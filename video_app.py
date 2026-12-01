@@ -148,8 +148,11 @@ def run_video_app(initial_path, make_detectors, analyze):
                 canvas.coords(image, canvas.winfo_width() // 2, canvas.winfo_height() // 2)
                 canvas.itemconfigure(image, image=photo)
                 if not paused.is_set():
-                    active = sum(v["emergency_lights_active"] for v in record["vehicles"])
-                    status.set(f"{record['timestamp_s']:.2f} s  ·  Pojazdy {len(record['vehicles'])}  ·  Aktywne koguty {active}")
+                    active = int(record["emergency_active"])
+                    status.set(
+                        f"Pojazdy {len(record['vehicles'])}  ·  "
+                        f"Aktywne koguty {'TAK' if active else 'NIE'}"
+                    )
         while not messages.empty():
             token, message = messages.get_nowait()
             if token == session:
