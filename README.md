@@ -74,14 +74,28 @@ widoczny błysk przypisany do aktywnych kogutów. Okno domyślnie ładuje
 Podgląd używa Tkintera i działa z `opencv-python-headless`. Odtwarzanie jest
 bez dźwięku. Gdy przetwarzanie nie nadąża, podgląd pokazuje najnowszy wynik.
 
+#### Odzyskiwanie ID po zmianie kamery
+
+Jeśli lokalnie jest model `models/vehicle-reid-0001/osnet_ain_x1_0_vehicle_reid.onnx`,
+aplikacja używa go domyślnie. W zapisie MP4 i w trybie kamery można go włączyć
+przełącznikiem `--vehicle-reid`. W aplikacji `--no-vehicle-reid` go wyłącza.
+
+Program porównuje wygląd auta z próbkami z ostatnich 15 sekund. Przy wyraźnym
+dopasowaniu przywraca ID. Po wykrytym cięciu obrazowym albo otwarciu drugiego
+filmu w tym samym oknie liczenie kogutów zaczyna się od nowa. Zamknięcie okna
+kończy wspólną sesję. Opcja działa także po krótkim zniknięciu auta z kadru.
+W JSONL `local_track_id` identyfikuje ślad w aktualnym ujęciu, a `reidentified`
+oznacza klatkę, w której przywrócono wcześniejsze `track_id`.
+
 #### Praca na żywo
 
-Podaj numer kamery lokalnej albo adres strumienia RTSP. Opcja `--device GPU`
-wybiera GPU dostępne w OpenVINO. Bez tej opcji program używa CPU.
+Podaj numer kamery lokalnej albo adres strumienia RTSP. Program domyślnie używa
+CPU, także w aplikacji. Na zintegrowanym GPU model Nano działał wolniej: około
+50 ms na klatkę zamiast około 22 ms na CPU. Opcja `--device GPU` nadal wymusza GPU.
 
 ```powershell
-.\wykryj.cmd --camera 0 --device GPU
-.\wykryj.cmd --stream "rtsp://adres-kamery/sciezka" --device GPU
+.\wykryj.cmd --camera 0
+.\wykryj.cmd --stream "rtsp://adres-kamery/sciezka"
 ```
 
 Tryb live wypisuje jeden rekord JSONL na przetworzoną klatkę i nie zapisuje MP4.
@@ -98,15 +112,23 @@ Jeśli masz `models/weights_openvino_model/weights.xml` i odpowiadający mu plik
 `weights.bin`, uruchom analizę z dodatkowym detektorem lamp.
 
 ```powershell
-.\wykryj.cmd ".\filmy\KolumnaAlarmowa.mp4" --device GPU --beacon-model ".\models\weights_openvino_model\weights.xml" --output-dir ".\wyniki\model-kogutow"
+.\wykryj.cmd ".\filmy\KolumnaAlarmowa.mp4" --beacon-model ".\models\weights_openvino_model\weights.xml" --output-dir ".\wyniki\model-kogutow"
 ```
 
 Tej samej opcji `--beacon-model` można użyć z `--camera` i `--stream`. Domyślnie
 detektor lamp działa na CPU co około `0.4` s, w tle w trybie live. Po dopasowaniu
-lampy do dachu pojazdu kod mierzy niebieskie błyski również w miejscu lampy.
-Dotychczasowe reguły kontrastu działają także dla pojazdów bez dopasowania.
-Pole `beacon` w JSONL zawiera klasę lampy, pewność, wiek detekcji i informację
-`blue_flashing` o potwierdzeniu błysków w obszarze lampy.
+lampy do dachu pojazdu kod mierzy niebieskie i czerwone błyski również w miejscu
+lampy. Dotychczasowe reguły kontrastu działają także dla pojazdów bez dopasowania.
+Pole `beacon` w JSONL zawiera klasę lampy, pewność, wiek detekcji oraz pola
+`blue_flashing` i `red_flashing` o potwierdzeniu błysków w obszarze lampy.
+
+Pojazd jest oznaczany tylko wtedy, gdy ma włączone sygnały. Radiowóz, karetka
+lub wóz strażacki bez kogutów pozostaje zwykłym pojazdem, nawet jeśli model
+rozpoznał klasę `emergency vehicle`. Ta klasa jedynie zwiększa czułość. Model
+często zmienia etykietę wozu strażackiego lub karetki między `truck`, `car`
+i `emergency vehicle`. Po 3 klatkach z etykietą `emergency vehicle` kod przyjmuje
+dla tego śladu słabsze niebieskie błyski (kontrast 25 zamiast 65), np. małe
+lampy karetki w dzień.
 
 Wagi YOLO26 `.pt` wyeksportuj do statycznego OpenVINO z pakietem Ultralytics.
 Pakiet jest potrzebny do eksportu. Skrypt do analizy ładuje już gotowe pliki IR.

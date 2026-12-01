@@ -8,9 +8,50 @@ import numpy as np
 
 from beacon_detector import BeaconDetection
 from detect_vehicles import BeaconSupport, EmergencyLightTracker, annotate, process_live, red_roof_levels
+from vehicle_reid import VehicleReID
 
 
 class EmergencyLightTrackerTest(unittest.TestCase):
+    def test_reid_recovers_identity_after_a_cut_but_resets_flashes(self):
+        class Appearance:
+            def encode(self, frame, box):
+                return np.array([1.0, 0.0])
+
+        tracker = EmergencyLightTracker(reid=VehicleReID(Appearance()))
+        dark = np.zeros((120, 200, 3), dtype=np.uint8)
+        light = np.full_like(dark, 200)
+        first = {"box_2d": [20, 38, 78, 91], "vehicle_class": "car"}
+        tracker.update(dark, [first], 0.0)
+        tracker.tracks[first["local_track_id"]].signals[0].active_until = 5.0
+        tracker.update(dark, [first], 0.1)
+        self.assertTrue(first["emergency_lights_active"])
+
+        second = {"box_2d": [23, 38, 81, 91], "vehicle_class": "emergency vehicle"}
+        tracker.update(light, [second], 0.2)
+        self.assertEqual(second["track_id"], first["track_id"])
+        self.assertNotEqual(second["local_track_id"], first["local_track_id"])
+        self.assertTrue(second["reidentified"])
+        self.assertFalse(second["emergency_lights_active"])
+
+    def test_reid_gives_a_new_id_for_an_ambiguous_match_in_a_new_source(self):
+        class Appearance:
+            def encode(self, frame, box):
+                return np.array([1.0, 0.0])
+
+        reid = VehicleReID(Appearance())
+        frame = np.zeros((120, 200, 3), dtype=np.uint8)
+        tracker = EmergencyLightTracker(reid=reid)
+        vehicles = [{"box_2d": [x, 38, x + 58, 91], "vehicle_class": "car"} for x in (20, 100)]
+        tracker.update(frame, vehicles, 0.0)
+        tracker.update(frame, vehicles, 0.1)
+        previous_ids = {v["track_id"] for v in vehicles}
+
+        other_camera = EmergencyLightTracker(reid=reid)
+        new = {"box_2d": [60, 38, 118, 91], "vehicle_class": "car"}
+        other_camera.update(frame, [new], 0.0)
+        self.assertNotIn(new["track_id"], previous_ids)
+        self.assertFalse(new["reidentified"])
+
     def test_pink_rectangles_mark_model_beacon_and_visible_flash(self):
         frame = np.zeros((90, 170, 3), dtype=np.uint8)
         frame[26:32, 112:120] = (255, 40, 0)
@@ -213,6 +254,106 @@ class EmergencyLightTrackerTest(unittest.TestCase):
                     [vehicle["emergency_light_colors"] for vehicle in vehicles],
                     [["red"] if 28 <= index <= 44 else [], [], [], [], []],
                 )
+
+    def test_blue_contrast_finds_a_light_bar_inside_the_vehicle_box(self):
+        tracker = EmergencyLightTracker(blue_contrast=True)
+        # The box touches the top edge of the frame, so there is nothing above it.
+        vehicle = {"box_2d": [20, 0, 78, 53], "vehicle_class": "car"}
+        for index in range(28):
+            frame = np.zeros((120, 120, 3), dtype=np.uint8)
+            if any(start <= index < start + 3 for start in (4, 14, 24)):
+                frame[2:6, 32:37] = (255, 40, 0)
+            tracker.update(frame, [vehicle], index / 20)
+        self.assertEqual(vehicle["emergency_light_colors"], ["blue"])
+
+    def test_red_already_lit_in_the_first_frame_is_not_a_flash(self):
+        tracker = EmergencyLightTracker()
+        vehicle = {"box_2d": [20, 38, 78, 91], "vehicle_class": "car"}
+        for index in range(20):
+            frame = np.zeros((120, 120, 3), dtype=np.uint8)
+            # Steady red on both sides, with one dip and one return.
+            if not 5 <= index < 8:
+                frame[38:42, 28:34] = (120, 85, 220)
+                frame[38:42, 62:68] = (120, 85, 220)
+            tracker.update(frame, [vehicle], index / 20)
+            self.assertEqual(vehicle["emergency_light_colors"], [])
+
+    @patch("detect_vehicles.FLASH_MIN_PULSES", 2)
+    def test_red_flicker_on_a_small_red_car_is_not_a_flash(self):
+        tracker = EmergencyLightTracker()
+        vehicle = {"box_2d": [20, 38, 42, 60], "vehicle_class": "car"}
+        for index in range(30):
+            frame = np.zeros((120, 120, 3), dtype=np.uint8)
+            # Compression makes the whole red body pulse on both sides of the roof.
+            frame[30:60, 20:42] = (120, 85, 220) if index % 6 < 3 else (60, 40, 110)
+            tracker.update(frame, [vehicle], index / 20)
+            self.assertEqual(vehicle["emergency_light_colors"], [])
+
+    def test_one_red_patch_in_the_middle_of_the_roof_is_not_two_lamps(self):
+        frame = np.zeros((120, 120, 3), dtype=np.uint8)
+        box = [20, 38, 80, 91]
+        frame[38:42, 49:51] = (120, 85, 220)
+        self.assertEqual(red_roof_levels(frame, box, [box]), [0.0, 0.0])
+
+    def test_emergency_vehicle_without_lights_is_not_marked(self):
+        tracker = EmergencyLightTracker(blue_contrast=True)
+        frame = np.zeros((120, 120, 3), dtype=np.uint8)
+        frame_out = frame.copy()
+        for index in range(10):
+            ambulance = {"box_2d": [20, 38, 78, 91], "vehicle_class": "emergency vehicle", "confidence": 0.9}
+            tracker.update(frame, [ambulance], index / 20)
+        self.assertTrue(tracker.tracks[ambulance["track_id"]].emergency)
+        self.assertFalse(ambulance["emergency_lights_active"])
+        self.assertNotIn("emergency_vehicle", ambulance)
+        annotate(frame_out, [ambulance])
+        self.assertTrue(np.all(frame_out[38, 20:78] == (0, 220, 100)))
+
+    def test_emergency_label_on_a_duplicate_box_counts_for_the_kept_vehicle(self):
+        tracker = EmergencyLightTracker()
+        frame = np.zeros((120, 120, 3), dtype=np.uint8)
+        for index in range(3):
+            truck = {"box_2d": [20, 38, 78, 91], "vehicle_class": "truck", "confidence": 0.8}
+            label = {"box_2d": [21, 39, 78, 91], "vehicle_class": "emergency vehicle", "confidence": 0.65}
+            vehicles = [truck, label]
+            tracker.update(frame, vehicles, index / 20)
+            self.assertEqual(vehicles, [truck])
+        self.assertTrue(tracker.tracks[truck["track_id"]].emergency)
+
+    def test_emergency_labels_add_up_on_a_track(self):
+        tracker = EmergencyLightTracker()
+        frame = np.zeros((120, 120, 3), dtype=np.uint8)
+        labels = ["emergency vehicle", "truck", "emergency vehicle", "truck", "emergency vehicle", "truck", "car"]
+        recognised = []
+        for index, vehicle_class in enumerate(labels):
+            vehicle = {"box_2d": [20, 38, 78, 91], "vehicle_class": vehicle_class, "confidence": 0.45}
+            tracker.update(frame, [vehicle], index / 20)
+            recognised.append(tracker.tracks[vehicle["track_id"]].emergency)
+        self.assertEqual(recognised, [False, False, False, False, True, True, True])
+
+    def test_one_emergency_label_does_not_lower_the_flash_threshold(self):
+        tracker = EmergencyLightTracker(blue_contrast=True)
+        for index in range(28):
+            frame = np.zeros((120, 120, 3), dtype=np.uint8)
+            if any(start <= index < start + 3 for start in (4, 14, 24)):
+                frame[32:36, 32:37] = (220, 40, 180)
+            vehicle_class = "emergency vehicle" if index == 0 else "car"
+            vehicle = {"box_2d": [20, 38, 78, 91], "vehicle_class": vehicle_class, "confidence": 0.9}
+            tracker.update(frame, [vehicle], index / 20)
+        self.assertEqual(vehicle["emergency_light_colors"], [])
+
+    def test_faint_blue_flashes_count_only_on_an_emergency_vehicle(self):
+        tracker = EmergencyLightTracker(blue_contrast=True)
+        ambulance = {"box_2d": [20, 38, 78, 91], "vehicle_class": "emergency vehicle", "confidence": 0.9}
+        car = {"box_2d": [110, 38, 168, 91], "vehicle_class": "car", "confidence": 0.9}
+        for index in range(28):
+            frame = np.zeros((120, 200, 3), dtype=np.uint8)
+            if any(start <= index < start + 3 for start in (4, 14, 24)):
+                # Faint daylight flash: strength about 40, below the normal contrast of 65.
+                frame[32:36, 32:37] = (220, 40, 180)
+                frame[32:36, 122:127] = (220, 40, 180)
+            vehicles = [dict(ambulance), dict(car)]
+            tracker.update(frame, vehicles, index / 20)
+        self.assertEqual([v["emergency_light_colors"] for v in vehicles], [["blue"], []])
 
     def test_red_lights_in_an_overlapping_vehicle_box_are_ignored(self):
         frame = np.zeros((120, 120, 3), dtype=np.uint8)

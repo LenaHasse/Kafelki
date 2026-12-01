@@ -3,3 +3,4 @@ __pycache__/
 .test-media/
 /wyniki/
 /filmy/
+.DS_Store
