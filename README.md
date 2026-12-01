@@ -55,6 +55,9 @@ Film uruchomisz jedną komendą. Wyniki trafią do katalogu `wyniki` w projekcie
 .\wykryj.cmd "C:\Filmy\moje nagranie.mp4"
 ```
 
+Domyślnie program wykrywa niebieskie błyski na podstawie zmian kontrastu nad
+dachem pojazdu. Do porównań z wcześniejszym trybem użyj `--no-blue-contrast`.
+
 Jeśli masz Pythona 3.14, możesz użyć `py -3.14` w poleceniu tworzącym środowisko.
 Jeśli `python` otwiera Microsoft Store, użyj launchera `py` albo podaj pełną
 ścieżkę do zainstalowanego `python.exe`.

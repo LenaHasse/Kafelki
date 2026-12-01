@@ -21,16 +21,20 @@ VEHICLE_CLASSES = {
 }
 TRACK_MAX_GAP_S = 0.35
 TRACK_MIN_IOU = 0.25
+VEHICLE_DUPLICATE_IOU = 0.85
 FLASH_DEBOUNCE_S = 0.025
 FLASH_MIN_INTERVAL_S = 0.12
 FLASH_WINDOW_S = 2.0
-FLASH_MIN_PULSES = 3
-LIGHT_ROWS = ((0.0, 0.35), (0.25, 0.78))
+FLASH_MIN_PULSES = 2
+ROOF_MARGIN_ABOVE = 0.20
+ROOF_DEPTH_INSIDE = 0.15
 LIGHT_COLUMNS = ((0.12, 0.47), (0.325, 0.675), (0.53, 0.88))
 RED_ROOF_SIDES = ((0.05, 0.47), (0.53, 0.95))
 RED_LIGHT_CLASSES = {"car", "emergency vehicle", "truck"}
 RED_FLASH_CONTRAST = 45
 RED_FLASH_FLOOR = 55
+BLUE_FLASH_CONTRAST = 65
+BLUE_CONTRAST_MIN_PULSES = 3
 
 
 def download_model(variant):
@@ -94,35 +98,68 @@ def box_iou(first, second):
     return intersection / union
 
 
+def remove_duplicate_vehicle_boxes(vehicles):
+    by_confidence = sorted(
+        range(len(vehicles)), key=lambda index: vehicles[index].get("confidence", 0.0), reverse=True
+    )
+    kept = []
+    for index in by_confidence:
+        box = vehicles[index]["box_2d"]
+        if all(box_iou(box, vehicles[other]["box_2d"]) < VEHICLE_DUPLICATE_IOU for other in kept):
+            kept.append(index)
+    vehicles[:] = [vehicles[index] for index in sorted(kept)]
+
+
+def roof_band(top, height):
+    start = max(0, top - round(height * ROOF_MARGIN_ABOVE))
+    end = top + round(height * ROOF_DEPTH_INSIDE)
+    return start, end
+
+
 def blue_light_regions(frame, box):
     left, top, right, bottom = box
     width, height = right - left, bottom - top
     if min(width, height) < 24:
-        return ((False, False),) * (len(LIGHT_ROWS) * len(LIGHT_COLUMNS))
+        return ((False, False),) * len(LIGHT_COLUMNS)
 
-    roof_top = max(0, top - round(height * 0.12))
-    roof_margin = top - roof_top
-    vehicle = frame[roof_top:bottom, left:right]
-    hsv = cv2.cvtColor(vehicle, cv2.COLOR_BGR2HSV)
+    start, end = roof_band(top, height)
+    hsv = cv2.cvtColor(frame[start:end, left:right], cv2.COLOR_BGR2HSV)
     blue = cv2.inRange(hsv, (98, 125, 225), (135, 255, 255))
     blue_tones = cv2.inRange(hsv, (95, 85, 100), (138, 255, 255))
+    lit_tones = cv2.inRange(hsv, (95, 85, 205), (138, 255, 255))
     signals = []
-    for row_start, row_end in LIGHT_ROWS:
-        start = roof_margin + int(height * row_start) if row_start else 0
-        end = roof_margin + int(height * row_end)
-        for column_start, column_end in LIGHT_COLUMNS:
-            columns = slice(int(width * column_start), int(width * column_end))
-            region = blue[start:end, columns]
-            blue_pixels = cv2.countNonZero(region)
-            tinted_pixels = cv2.countNonZero(blue_tones[start:end, columns])
-            minimum_pixels = max(4, region.size * 0.001)
-            light_started = (
-                minimum_pixels <= blue_pixels <= region.size * 0.12
-                and tinted_pixels <= max(3 * blue_pixels, region.size * 0.04)
-            )
-            light_continues = tinted_pixels >= minimum_pixels
-            signals.append((light_started, light_continues))
+    for column_start, column_end in LIGHT_COLUMNS:
+        columns = slice(int(width * column_start), int(width * column_end))
+        region = blue[:, columns]
+        blue_pixels = cv2.countNonZero(region)
+        tinted_pixels = cv2.countNonZero(blue_tones[:, columns])
+        lit_pixels = cv2.countNonZero(lit_tones[:, columns])
+        minimum_pixels = max(4, region.size * 0.001)
+        light_started = (
+            minimum_pixels <= blue_pixels <= region.size * 0.12
+            and tinted_pixels < region.size * 0.60
+            and lit_pixels <= max(3 * blue_pixels, region.size * 0.04)
+        )
+        light_continues = lit_pixels >= minimum_pixels
+        signals.append((light_started, light_continues))
     return signals
+
+
+def blue_roof_levels(frame, box):
+    left, top, right, bottom = box
+    width, height = right - left, bottom - top
+    start, _ = roof_band(top, height)
+    if start == top or min(width, height) < 15:
+        return (0.0,) * len(LIGHT_COLUMNS)
+
+    blue, _, red = cv2.split(frame[start:top, left:right].astype(np.int16))
+    difference = blue - red
+    strength = np.where((blue >= 170) & (difference >= 22), difference, 0)
+    levels = []
+    for first, last in LIGHT_COLUMNS:
+        pixels = strength[:, int(width * first):int(width * last)].ravel()
+        levels.append(float(np.partition(pixels, -12)[-12:].mean()) if pixels.size >= 12 else 0.0)
+    return levels
 
 
 def red_roof_levels(frame, box, vehicle_boxes):
@@ -131,8 +168,7 @@ def red_roof_levels(frame, box, vehicle_boxes):
     if min(width, height) < 15:
         return (0.0, 0.0)
 
-    start = max(0, top - round(height * 0.12))
-    end = top + round(height * 0.30)
+    start, end = roof_band(top, height)
     blue, green, red = cv2.split(frame[start:end, left:right].astype(np.int16))
     # Red strobes may have a pale center and a pink halo in compressed video.
     strength = np.where((red >= 150) & (red - blue >= 12), np.maximum(red - green, 0), 0)
@@ -178,27 +214,29 @@ class FlashSignal:
 
 
 @dataclass
-class RedFlashSignal:
+class ContrastFlashSignal:
     high: bool = False
-    extreme: float = 0
+    extreme: float | None = 0
     rises: deque[float] = field(default_factory=deque)
 
-    def update(self, level, timestamp):
+    def update(self, level, timestamp, contrast, floor, pulses):
         while self.rises and timestamp - self.rises[0] > FLASH_WINDOW_S:
             self.rises.popleft()
+        if self.extreme is None:
+            self.extreme = level
         if self.high:
             self.extreme = max(self.extreme, level)
-            if self.extreme - level >= RED_FLASH_CONTRAST:
+            if self.extreme - level >= contrast:
                 self.high = False
                 self.extreme = level
         else:
             self.extreme = min(self.extreme, level)
-            if level >= RED_FLASH_FLOOR and level - self.extreme >= RED_FLASH_CONTRAST:
+            if level >= floor and level - self.extreme >= contrast:
                 self.high = True
                 self.extreme = level
                 if not self.rises or timestamp - self.rises[-1] >= FLASH_MIN_INTERVAL_S:
                     self.rises.append(timestamp)
-        return len(self.rises) >= FLASH_MIN_PULSES
+        return len(self.rises) >= pulses
 
 
 @dataclass
@@ -206,19 +244,22 @@ class VehicleTrack:
     box: list[int]
     last_seen: float
     signals: list[FlashSignal] = field(default_factory=lambda: [
-        FlashSignal() for _ in range(len(LIGHT_ROWS) * len(LIGHT_COLUMNS))
+        FlashSignal() for _ in LIGHT_COLUMNS
     ])
-    roof_signals: tuple[RedFlashSignal, RedFlashSignal] = field(
-        default_factory=lambda: (RedFlashSignal(), RedFlashSignal())
+    roof_signals: tuple[ContrastFlashSignal, ContrastFlashSignal] = field(
+        default_factory=lambda: (ContrastFlashSignal(), ContrastFlashSignal())
     )
+    blue_contrast_signals: list[ContrastFlashSignal] = field(default_factory=list)
 
 
 class EmergencyLightTracker:
-    def __init__(self):
+    def __init__(self, *, blue_contrast=False):
         self.tracks = {}
         self.next_id = 1
+        self.blue_contrast = blue_contrast
 
     def update(self, frame, vehicles, timestamp):
+        remove_duplicate_vehicle_boxes(vehicles)
         self.tracks = {
             track_id: track for track_id, track in self.tracks.items()
             if timestamp - track.last_seen <= TRACK_MAX_GAP_S
@@ -245,20 +286,28 @@ class EmergencyLightTracker:
                 track_id = self.next_id
                 self.next_id += 1
                 self.tracks[track_id] = VehicleTrack(box, timestamp)
+                if self.blue_contrast:
+                    self.tracks[track_id].blue_contrast_signals = [
+                        ContrastFlashSignal(extreme=None) for _ in LIGHT_COLUMNS
+                    ]
 
             track = self.tracks[track_id]
             track.box = box
             track.last_seen = timestamp
-            active_regions = [
-                signal.update(started, continues, timestamp)
-                for signal, (started, continues) in zip(
-                    track.signals, blue_light_regions(frame, box), strict=True
-                )
-            ]
+            if self.blue_contrast:
+                active_regions = [
+                    signal.update(level, timestamp, BLUE_FLASH_CONTRAST, 0, BLUE_CONTRAST_MIN_PULSES)
+                    for signal, level in zip(track.blue_contrast_signals, blue_roof_levels(frame, box), strict=True)
+                ]
+            else:
+                active_regions = [
+                    signal.update(started, continues, timestamp)
+                    for signal, (started, continues) in zip(track.signals, blue_light_regions(frame, box), strict=True)
+                ]
             colors = ["blue"] if any(active_regions) else []
             if vehicle.get("vehicle_class") in RED_LIGHT_CLASSES:
                 roof_active = [
-                    signal.update(level, timestamp)
+                    signal.update(level, timestamp, RED_FLASH_CONTRAST, RED_FLASH_FLOOR, FLASH_MIN_PULSES)
                     for signal, level in zip(
                         track.roof_signals, red_roof_levels(frame, box, vehicle_boxes), strict=True
                     )
@@ -275,6 +324,8 @@ def annotate(frame, vehicles):
         active = vehicle.get("emergency_lights_active", False)
         color = (255, 130, 0) if active else (0, 220, 100)
         label = "AKTYWNE KOGUTY" if active else f"vehicle {vehicle['confidence']:.2f}"
+        if "track_id" in vehicle:
+            label = f"{label} ID {vehicle['track_id']}"
         left, top, right, bottom = vehicle["box_2d"]
         cv2.rectangle(frame, (left, top), (right - 1, bottom - 1), color, 2)
         cv2.putText(
@@ -295,7 +346,7 @@ def process_image(source, media_path, data_path, detector):
     return 1
 
 
-def process_video(source, media_path, data_path, detector):
+def process_video(source, media_path, data_path, detector, *, blue_contrast=False):
     capture = cv2.VideoCapture(str(source))
     try:
         ok, frame = capture.read()
@@ -314,7 +365,7 @@ def process_video(source, media_path, data_path, detector):
             "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(media_path),
         ]
 
-        tracker = EmergencyLightTracker()
+        tracker = EmergencyLightTracker(blue_contrast=blue_contrast)
         frame_index = 0
         with (
             subprocess.Popen(command, stdin=subprocess.PIPE) as encoder,
@@ -349,6 +400,10 @@ def main():
     parser.add_argument("--model", choices=MODELS, default="nano")
     parser.add_argument("--conf", type=float, default=0.4, help="Próg pewności od 0 do 1")
     parser.add_argument("--output-dir", type=Path, default=Path("wyniki"))
+    parser.add_argument(
+        "--blue-contrast", action=argparse.BooleanOptionalAction, default=True,
+        help="Wykrywaj niebieskie błyski nad dachem na podstawie zmian kontrastu w filmie (domyślnie)",
+    )
     args = parser.parse_args()
 
     source = args.input.expanduser()
@@ -381,8 +436,12 @@ def main():
         staged_media = staging_dir / media_path.name
         staged_data = staging_dir / data_path.name
         try:
-            process = process_video if is_video else process_image
-            frame_count = process(source, staged_media, staged_data, detector)
+            if is_video:
+                frame_count = process_video(
+                    source, staged_media, staged_data, detector, blue_contrast=args.blue_contrast
+                )
+            else:
+                frame_count = process_image(source, staged_media, staged_data, detector)
             staged_media.rename(media_path)
             staged_data.rename(data_path)
         finally:
