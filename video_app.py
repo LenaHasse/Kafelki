@@ -1,5 +1,6 @@
 import math
 import time
+from collections import deque
 from pathlib import Path
 from queue import Empty, Full, Queue
 from threading import Event, Thread
@@ -70,6 +71,7 @@ def run_video_app(initial_path, make_detectors, analyze):
     stop = Event()
     paused = Event()
     photo = None
+    shown_at = deque()  # czasy wyświetlenia klatek z ostatniej sekundy (do liczenia FPS)
 
     def offer_frame(entry):
         try:
@@ -108,6 +110,7 @@ def run_video_app(initial_path, make_detectors, analyze):
         stop.set()
         session += 1
         stop, paused = Event(), Event()
+        shown_at.clear()
         canvas.itemconfigure(image, image="")
         status.set(f"Ładowanie filmu i detektorów…  ·  {path.name}")
         pause_button.configure(text="Wstrzymaj", state="normal")
@@ -123,6 +126,7 @@ def run_video_app(initial_path, make_detectors, analyze):
     def toggle_pause():
         if paused.is_set():
             paused.clear()
+            shown_at.clear()
             pause_button.configure(text="Wstrzymaj")
             status.set("Wznawianie…")
         else:
@@ -148,8 +152,15 @@ def run_video_app(initial_path, make_detectors, analyze):
                 canvas.coords(image, canvas.winfo_width() // 2, canvas.winfo_height() // 2)
                 canvas.itemconfigure(image, image=photo)
                 if not paused.is_set():
+                    now = time.monotonic()
+                    shown_at.append(now)
+                    while now - shown_at[0] > 1.0:
+                        shown_at.popleft()
+                    span = now - shown_at[0]
+                    fps = (len(shown_at) - 1) / span if span > 0 else 0.0
                     active = int(record["emergency_active"])
                     status.set(
+                        f"FPS {fps:.1f}  ·  "
                         f"Pojazdy {len(record['vehicles'])}  ·  "
                         f"Aktywne koguty {'TAK' if active else 'NIE'}"
                     )
