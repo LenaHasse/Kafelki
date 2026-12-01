@@ -66,6 +66,37 @@ class EmergencyLightTrackerTest(unittest.TestCase):
         self.assertTrue(pink[22, 26])
         self.assertTrue(pink[24:34, 109:122].any())
 
+    def draw_json_overlay(frame, record):
+        emergency = record["emergency_active"]
+        vehicles = record["vehicles"]
+
+        color = (0, 0, 255) if emergency else (0, 220, 100)
+
+        lines = [
+            f"Emergency active: {'YES' if emergency else 'NO'}",
+            f"Vehicles detected: {len(vehicles)}",
+        ]
+
+        for i, vehicle in enumerate(vehicles):
+            lines.append(
+                f"Vehicle {i + 1}: confidence {vehicle['confidence']:.2f}"
+            )
+
+        x, y = 20, 35
+
+        for line in lines:
+            cv2.putText(
+                frame,
+                line,
+                (x, y),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.65,
+                color,
+                2,
+                cv2.LINE_AA,
+            )
+            y += 30
+
     def test_beacon_confirmation_belongs_to_one_vehicle_and_expires(self):
         lamp = BeaconDetection((44, 35, 54, 41), 0.9, 3)
         vehicle_boxes = [(10, [20, 38, 78, 91]), (11, [45, 37, 103, 90])]
