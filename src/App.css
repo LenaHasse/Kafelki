@@ -1,0 +1,190 @@
+:root {
+    --navy: #102653;
+    --yellow: #ffe69c;
+    --mint: #a7cec6;
+    --blue: #8ca7c5;
+    --orange: #f97b19;
+    --white: #fafaf7;
+}
+
+.app {
+    max-width: 1200px;
+    margin: auto;
+    padding: 30px;
+}
+
+header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    border-bottom: 1px solid #dddddd;
+    padding-bottom: 20px;
+}
+
+header img {
+    width: 180px;
+}
+
+header span {
+    font-size: 13px;
+    font-weight: bold;
+}
+
+h1 {
+    font-size: 32px;
+    margin-bottom: 8px;
+}
+
+p {
+    margin: 5px 0;
+    color: #64748b;
+}
+
+.statistics {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 20px;
+    margin: 25px 0;
+}
+
+.tile {
+    padding: 25px;
+    border-radius: 18px;
+}
+
+.tile h2 {
+    font-size: 36px;
+    margin: 12px 0 0;
+}
+
+.mint {
+    background: var(--mint);
+}
+
+.yellow {
+    background: var(--yellow);
+}
+
+.blue {
+    background: var(--blue);
+}
+
+.video-container {
+    background: var(--navy);
+    border-radius: 18px;
+    overflow: hidden;
+    aspect-ratio: 16 / 9;
+}
+
+video {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+}
+
+.placeholder {
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 15px;
+    color: var(--blue);
+}
+
+.placeholder p {
+    color: white;
+}
+
+.status {
+    display: flex;
+    align-items: center;
+    gap: 20px;
+    background: #fff0df;
+    padding: 20px;
+    border-radius: 16px;
+    margin-top: 20px;
+}
+
+.status svg {
+    color: var(--orange);
+}
+
+.status h3 {
+    margin: 0;
+}
+
+.actions {
+    display: flex;
+    gap: 15px;
+    margin-top: 20px;
+}
+
+.upload-button, .export-button {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    padding: 16px;
+    border: none;
+    border-radius: 12px;
+    font-weight: bold;
+    cursor: pointer;
+}
+
+.upload-button {
+    background: var(--navy);
+    color: white;
+}
+
+.export-button {
+    background: var(--orange);
+    color: var(--navy);
+}
+
+.export-button:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
+footer {
+    text-align: center;
+    font-size: 12px;
+    margin-top: 30px;
+    color: #64748b;
+}
+
+@media (max-width: 600px) {
+    .app {
+        padding: 15px;
+    }
+
+    .statistics {
+        gap: 8px;
+    }
+
+    .tile {
+        padding: 12px;
+    }
+
+    .tile h2 {
+        font-size: 24px;
+    }
+
+    
+}
+
+.statistics {
+    grid-template-columns: repeat(4, 1fr);
+}
+
+.orange {
+    background: var(--orange);
+}
+
+@media (max-width: 600px) {
+    .statistics {
+        grid-template-columns: repeat(2, 1fr);
+    }
+}
