@@ -579,7 +579,9 @@ def visible_flash_box(frame, box, colors):
             min(last, first + x + w + 2), min(end, start + y + h + 2)]
 
 
-def annotate(frame, vehicles):
+def annotate(frame, vehicles, *, emergency_only=False):
+    if emergency_only:
+        vehicles = [vehicle for vehicle in vehicles if vehicle.get("emergency_lights_active", False)]
     lamps = []
 
     for vehicle in vehicles:
@@ -603,13 +605,19 @@ def annotate(frame, vehicles):
         active = vehicle.get("emergency_lights_active", False)
         color = (255, 130, 0) if active else (0, 220, 100)
         label = "AKTYWNE KOGUTY" if active else f"vehicle {vehicle['confidence']:.2f}"
+        if emergency_only:
+            label = f"{vehicle['confidence']:.0%} {label}"
         if "track_id" in vehicle:
             track_id = vehicle["track_id"]
             label = f"{label} ID {track_id if track_id is not None else '...'}"
         left, top, right, bottom = vehicle["box_2d"]
         cv2.rectangle(frame, (left, top), (right - 1, bottom - 1), color, 2)
+        label_x = left
+        if emergency_only:
+            (label_width, _), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
+            label_x = max(0, min(left, frame.shape[1] - label_width))
         cv2.putText(
-            frame, label, (left, max(16, top - 5)),
+            frame, label, (label_x, max(16, top - 5)),
             cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1, cv2.LINE_AA,
         )
 
@@ -680,7 +688,8 @@ def create_output_json(vehicles):
     }
 
 
-def process_video(source, media_path, data_path, detector, *, blue_contrast=False, beacons=None, reid=None):
+def process_video(source, media_path, data_path, detector, *, blue_contrast=False, beacons=None, reid=None,
+                  include_frame_details=False, emergency_only=False):
     capture = cv2.VideoCapture(str(source))
     try:
         ok, frame = capture.read()
@@ -711,9 +720,11 @@ def process_video(source, media_path, data_path, detector, *, blue_contrast=Fals
                 timestamp = frame_index / fps
                 vehicles = detector.detect(frame)
                 tracker.update(frame, vehicles, timestamp)
-                annotate(frame, vehicles)
+                annotate(frame, vehicles, emergency_only=emergency_only)
                 encoder.stdin.write(frame.tobytes())
                 record = create_output_json(vehicles)
+                if include_frame_details:
+                    record.update(frame_index=frame_index, timestamp_s=timestamp, vehicles=vehicles)
                 data_file.write(json.dumps(record) + "\n")
                 frame_index += 1
                 ok, frame = capture.read()

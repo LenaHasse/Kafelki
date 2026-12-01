@@ -66,6 +66,23 @@ class EmergencyLightTrackerTest(unittest.TestCase):
         self.assertTrue(pink[22, 26])
         self.assertTrue(pink[24:34, 109:122].any())
 
+    def test_emergency_only_annotations_show_confidence_for_active_vehicle(self):
+        frame = np.zeros((90, 300, 3), dtype=np.uint8)
+        vehicles = [
+            {"box_2d": [10, 30, 70, 80], "confidence": 0.9, "track_id": 1,
+             "beacon": {"box_2d": [26, 22, 47, 28]}},
+            {"box_2d": [230, 30, 290, 80], "confidence": 0.87, "track_id": 2,
+             "emergency_lights_active": True},
+        ]
+        with patch("detect_vehicles.cv2.putText") as put_text:
+            annotate(frame, vehicles, emergency_only=True)
+
+        self.assertFalse(frame[:, :70].any())
+        self.assertEqual(frame[30, 230].tolist(), [255, 130, 0])
+        put_text.assert_called_once()
+        self.assertEqual(put_text.call_args.args[1], "87% AKTYWNE KOGUTY ID 2")
+        self.assertLess(put_text.call_args.args[2][0], 230)
+
     def draw_json_overlay(frame, record):
         emergency = record["emergency_active"]
         vehicles = record["vehicles"]

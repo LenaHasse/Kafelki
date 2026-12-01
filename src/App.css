@@ -82,6 +82,16 @@ video {
     object-fit: contain;
 }
 
+.video-filename,
+.video-error {
+    margin-top: 10px;
+    overflow-wrap: anywhere;
+}
+
+.video-error {
+    color: #a32020;
+}
+
 .placeholder {
     height: 100%;
     display: flex;
@@ -143,6 +153,7 @@ video {
     color: var(--navy);
 }
 
+.upload-button:disabled,
 .export-button:disabled {
     opacity: 0.5;
     cursor: not-allowed;
@@ -161,6 +172,7 @@ footer {
     }
 
     .statistics {
+        grid-template-columns: repeat(2, 1fr);
         gap: 8px;
     }
 
@@ -172,19 +184,4 @@ footer {
         font-size: 24px;
     }
 
-    
-}
-
-.statistics {
-    grid-template-columns: repeat(4, 1fr);
-}
-
-.orange {
-    background: var(--orange);
-}
-
-@media (max-width: 600px) {
-    .statistics {
-        grid-template-columns: repeat(2, 1fr);
-    }
 }

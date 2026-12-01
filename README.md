@@ -193,6 +193,26 @@ przez model mogą zostać pominięte. Migające odbicia mogą dać fałszywy wyn
 
 ## Frontend (React + Vite)
 
+Uruchom backend w środowisku Pythona z zainstalowanymi zależnościami z
+`requirements.txt` i FFmpeg dostępnym w `PATH`.
+
+```bash
+python web_api.py
+```
+
+W drugim terminalu uruchom frontend.
+
+```bash
+npm install
+npm run dev
+```
+
+Otwórz adres podany przez Vite i wybierz **Upload MP4**. Film wynikowy pokazuje
+ramki i procentową pewność detekcji przy pojazdach z aktywnymi sygnałami.
+**Pipeline FPS** mierzy przepustowość analizy wraz z dekodowaniem i kodowaniem
+filmu, a **Active vehicles** liczy pojazdy z aktywnymi sygnałami w bieżącej
+klatce. **Export JSON** zapisuje metrykę FPS i dane dla wszystkich klatek.
+
 This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
 
 Currently, two official plugins are available:
