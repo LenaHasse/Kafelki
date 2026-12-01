@@ -4,10 +4,13 @@ import math
 import shutil
 import subprocess
 import sys
+from collections import deque
+from dataclasses import dataclass, field
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from uuid import uuid4
 
 import cv2
+import numpy as np
 
 
 MODELS = {"nano": "mayaku-n-det-street", "medium": "mayaku-m-det-street"}
@@ -16,6 +19,18 @@ VEHICLE_CLASSES = {
     "bicycle", "bus", "car", "construction vehicle", "e-scooter",
     "emergency vehicle", "motorcycle", "three-wheeler", "trailer", "train", "truck",
 }
+TRACK_MAX_GAP_S = 0.35
+TRACK_MIN_IOU = 0.25
+FLASH_DEBOUNCE_S = 0.025
+FLASH_MIN_INTERVAL_S = 0.12
+FLASH_WINDOW_S = 2.0
+FLASH_MIN_PULSES = 3
+LIGHT_ROWS = ((0.0, 0.35), (0.25, 0.78))
+LIGHT_COLUMNS = ((0.12, 0.47), (0.325, 0.675), (0.53, 0.88))
+RED_ROOF_SIDES = ((0.05, 0.47), (0.53, 0.95))
+RED_LIGHT_CLASSES = {"car", "emergency vehicle", "truck"}
+RED_FLASH_CONTRAST = 45
+RED_FLASH_FLOOR = 55
 
 
 def download_model(variant):
@@ -35,7 +50,7 @@ class VehicleDetector:
 
         self.predict = from_pretrained(download_model(variant), device="cpu")
         self.vehicle_labels = {
-            index for index, name in enumerate(self.predict.class_names)
+            index: name for index, name in enumerate(self.predict.class_names)
             if name.strip().casefold() in VEHICLE_CLASSES
         }
         if not self.vehicle_labels:
@@ -49,7 +64,8 @@ class VehicleDetector:
         for box, score, label in zip(
             detections.boxes, detections.scores, detections.labels, strict=True
         ):
-            if int(label) not in self.vehicle_labels:
+            vehicle_class = self.vehicle_labels.get(int(label))
+            if vehicle_class is None:
                 continue
             x1, y1, x2, y2 = box.tolist()
             left = max(0, math.floor(x1))
@@ -59,19 +75,210 @@ class VehicleDetector:
             if right > left and bottom > top:
                 vehicles.append({
                     "label": "vehicle",
+                    "vehicle_class": vehicle_class,
                     "confidence": round(float(score), 6),
                     "box_2d": [left, top, right, bottom],
                 })
         return vehicles
 
 
+def box_iou(first, second):
+    left, top, right, bottom = first
+    other_left, other_top, other_right, other_bottom = second
+    intersection = (
+        max(0, min(right, other_right) - max(left, other_left))
+        * max(0, min(bottom, other_bottom) - max(top, other_top))
+    )
+    union = (right - left) * (bottom - top)
+    union += (other_right - other_left) * (other_bottom - other_top) - intersection
+    return intersection / union
+
+
+def blue_light_regions(frame, box):
+    left, top, right, bottom = box
+    width, height = right - left, bottom - top
+    if min(width, height) < 24:
+        return ((False, False),) * (len(LIGHT_ROWS) * len(LIGHT_COLUMNS))
+
+    roof_top = max(0, top - round(height * 0.12))
+    roof_margin = top - roof_top
+    vehicle = frame[roof_top:bottom, left:right]
+    hsv = cv2.cvtColor(vehicle, cv2.COLOR_BGR2HSV)
+    blue = cv2.inRange(hsv, (98, 125, 225), (135, 255, 255))
+    blue_tones = cv2.inRange(hsv, (95, 85, 100), (138, 255, 255))
+    signals = []
+    for row_start, row_end in LIGHT_ROWS:
+        start = roof_margin + int(height * row_start) if row_start else 0
+        end = roof_margin + int(height * row_end)
+        for column_start, column_end in LIGHT_COLUMNS:
+            columns = slice(int(width * column_start), int(width * column_end))
+            region = blue[start:end, columns]
+            blue_pixels = cv2.countNonZero(region)
+            tinted_pixels = cv2.countNonZero(blue_tones[start:end, columns])
+            minimum_pixels = max(4, region.size * 0.001)
+            light_started = (
+                minimum_pixels <= blue_pixels <= region.size * 0.12
+                and tinted_pixels <= max(3 * blue_pixels, region.size * 0.04)
+            )
+            light_continues = tinted_pixels >= minimum_pixels
+            signals.append((light_started, light_continues))
+    return signals
+
+
+def red_roof_levels(frame, box, vehicle_boxes):
+    left, top, right, bottom = box
+    width, height = right - left, bottom - top
+    if min(width, height) < 15:
+        return (0.0, 0.0)
+
+    start = max(0, top - round(height * 0.12))
+    end = top + round(height * 0.30)
+    blue, green, red = cv2.split(frame[start:end, left:right].astype(np.int16))
+    # Red strobes may have a pale center and a pink halo in compressed video.
+    strength = np.where((red >= 150) & (red - blue >= 12), np.maximum(red - green, 0), 0)
+    for other in vehicle_boxes:
+        if other is box or box_iou(box, other) >= 0.70:
+            continue
+        x1, y1, x2, y2 = other
+        overlap_left, overlap_right = max(0, x1 - left), min(width, x2 - left)
+        overlap_top, overlap_bottom = max(0, y1 - start), min(end - start, y2 - start)
+        if overlap_left < overlap_right and overlap_top < overlap_bottom:
+            strength[overlap_top:overlap_bottom, overlap_left:overlap_right] = 0
+
+    levels = []
+    for side_start, side_end in RED_ROOF_SIDES:
+        values = strength[:, int(width * side_start):int(width * side_end)].ravel()
+        levels.append(float(np.partition(values, -4)[-4:].mean()))
+    return levels
+
+
+@dataclass
+class FlashSignal:
+    lit: bool = False
+    transition_since: float | None = None
+    rises: deque[float] = field(default_factory=deque)
+    active_until: float = -math.inf
+
+    def update(self, light_started, light_continues, timestamp):
+        light_visible = light_continues if self.lit else light_started
+        if light_visible == self.lit:
+            self.transition_since = None
+        elif self.transition_since is None:
+            self.transition_since = timestamp
+        elif timestamp - self.transition_since >= FLASH_DEBOUNCE_S:
+            self.lit = light_visible
+            self.transition_since = None
+            if self.lit and (not self.rises or timestamp - self.rises[-1] >= FLASH_MIN_INTERVAL_S):
+                while self.rises and timestamp - self.rises[0] > FLASH_WINDOW_S:
+                    self.rises.popleft()
+                self.rises.append(timestamp)
+                if len(self.rises) >= FLASH_MIN_PULSES:
+                    self.active_until = timestamp + FLASH_WINDOW_S
+        return timestamp < self.active_until
+
+
+@dataclass
+class RedFlashSignal:
+    high: bool = False
+    extreme: float = 0
+    rises: deque[float] = field(default_factory=deque)
+
+    def update(self, level, timestamp):
+        while self.rises and timestamp - self.rises[0] > FLASH_WINDOW_S:
+            self.rises.popleft()
+        if self.high:
+            self.extreme = max(self.extreme, level)
+            if self.extreme - level >= RED_FLASH_CONTRAST:
+                self.high = False
+                self.extreme = level
+        else:
+            self.extreme = min(self.extreme, level)
+            if level >= RED_FLASH_FLOOR and level - self.extreme >= RED_FLASH_CONTRAST:
+                self.high = True
+                self.extreme = level
+                if not self.rises or timestamp - self.rises[-1] >= FLASH_MIN_INTERVAL_S:
+                    self.rises.append(timestamp)
+        return len(self.rises) >= FLASH_MIN_PULSES
+
+
+@dataclass
+class VehicleTrack:
+    box: list[int]
+    last_seen: float
+    signals: list[FlashSignal] = field(default_factory=lambda: [
+        FlashSignal() for _ in range(len(LIGHT_ROWS) * len(LIGHT_COLUMNS))
+    ])
+    roof_signals: tuple[RedFlashSignal, RedFlashSignal] = field(
+        default_factory=lambda: (RedFlashSignal(), RedFlashSignal())
+    )
+
+
+class EmergencyLightTracker:
+    def __init__(self):
+        self.tracks = {}
+        self.next_id = 1
+
+    def update(self, frame, vehicles, timestamp):
+        self.tracks = {
+            track_id: track for track_id, track in self.tracks.items()
+            if timestamp - track.last_seen <= TRACK_MAX_GAP_S
+        }
+        matches = []
+        for index, vehicle in enumerate(vehicles):
+            for track_id, track in self.tracks.items():
+                overlap = box_iou(vehicle["box_2d"], track.box)
+                if overlap >= TRACK_MIN_IOU:
+                    matches.append((overlap, index, track_id))
+
+        assignments = {}
+        assigned_tracks = set()
+        for _, index, track_id in sorted(matches, reverse=True):
+            if index not in assignments and track_id not in assigned_tracks:
+                assignments[index] = track_id
+                assigned_tracks.add(track_id)
+
+        vehicle_boxes = [vehicle["box_2d"] for vehicle in vehicles]
+        for index, vehicle in enumerate(vehicles):
+            box = vehicle["box_2d"]
+            track_id = assignments.get(index)
+            if track_id is None:
+                track_id = self.next_id
+                self.next_id += 1
+                self.tracks[track_id] = VehicleTrack(box, timestamp)
+
+            track = self.tracks[track_id]
+            track.box = box
+            track.last_seen = timestamp
+            active_regions = [
+                signal.update(started, continues, timestamp)
+                for signal, (started, continues) in zip(
+                    track.signals, blue_light_regions(frame, box), strict=True
+                )
+            ]
+            colors = ["blue"] if any(active_regions) else []
+            if vehicle.get("vehicle_class") in RED_LIGHT_CLASSES:
+                roof_active = [
+                    signal.update(level, timestamp)
+                    for signal, level in zip(
+                        track.roof_signals, red_roof_levels(frame, box, vehicle_boxes), strict=True
+                    )
+                ]
+                if all(roof_active):
+                    colors.append("red")
+            vehicle["track_id"] = track_id
+            vehicle["emergency_lights_active"] = bool(colors)
+            vehicle["emergency_light_colors"] = colors
+
+
 def annotate(frame, vehicles):
-    color = (0, 220, 100)
     for vehicle in vehicles:
+        active = vehicle.get("emergency_lights_active", False)
+        color = (255, 130, 0) if active else (0, 220, 100)
+        label = "AKTYWNE KOGUTY" if active else f"vehicle {vehicle['confidence']:.2f}"
         left, top, right, bottom = vehicle["box_2d"]
         cv2.rectangle(frame, (left, top), (right - 1, bottom - 1), color, 2)
         cv2.putText(
-            frame, f"vehicle {vehicle['confidence']:.2f}", (left, max(16, top - 5)),
+            frame, label, (left, max(16, top - 5)),
             cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1, cv2.LINE_AA,
         )
 
@@ -107,6 +314,7 @@ def process_video(source, media_path, data_path, detector):
             "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(media_path),
         ]
 
+        tracker = EmergencyLightTracker()
         frame_index = 0
         with (
             subprocess.Popen(command, stdin=subprocess.PIPE) as encoder,
@@ -115,12 +323,14 @@ def process_video(source, media_path, data_path, detector):
             while ok:
                 if frame.shape[:2] != (height, width):
                     raise ValueError("Rozdzielczość klatek zmienia się w trakcie filmu.")
+                timestamp = frame_index / fps
                 vehicles = detector.detect(frame)
+                tracker.update(frame, vehicles, timestamp)
                 annotate(frame, vehicles)
                 encoder.stdin.write(frame.tobytes())
                 record = {
                     "frame_index": frame_index,
-                    "timestamp_s": round(frame_index / fps, 6),
+                    "timestamp_s": round(timestamp, 6),
                     "vehicles": vehicles,
                 }
                 data_file.write(json.dumps(record) + "\n")
@@ -165,13 +375,20 @@ def main():
         print(f"Ładowanie Mayaku Street ({args.model}, OpenVINO INT8 na CPU)...", flush=True)
         detector = VehicleDetector(args.model, args.conf)
         output_dir.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(dir=output_dir) as temporary_dir:
-            staged_media = Path(temporary_dir) / media_path.name
-            staged_data = Path(temporary_dir) / data_path.name
+        # Windows keeps the files' permissions when they are renamed.
+        staging_dir = output_dir / f".kafelki-{uuid4().hex}"
+        staging_dir.mkdir()
+        staged_media = staging_dir / media_path.name
+        staged_data = staging_dir / data_path.name
+        try:
             process = process_video if is_video else process_image
             frame_count = process(source, staged_media, staged_data, detector)
             staged_media.rename(media_path)
             staged_data.rename(data_path)
+        finally:
+            staged_media.unlink(missing_ok=True)
+            staged_data.unlink(missing_ok=True)
+            staging_dir.rmdir()
     except Exception as error:
         print(f"Błąd: {error}", file=sys.stderr)
         return 1
