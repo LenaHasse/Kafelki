@@ -61,6 +61,8 @@ dachem pojazdu. Do porównań z wcześniejszym trybem użyj `--no-blue-contrast`
 #### Okno z analizą podczas odtwarzania
 
 Uruchom aplikację bez argumentów i wybierz film albo podaj MP4 od razu.
+`wykryj.cmd` działa z katalogu `backend/` i z katalogu głównego repozytorium.
+Skrypt używa `.venv` z `backend/`, a jeśli go tam nie ma, z katalogu głównego.
 
 ```powershell
 .\wykryj.cmd
@@ -211,27 +213,36 @@ stronę i przekazuje żądania `/api/` do kontenera z detektorem. Pierwsze
 budowanie pobiera zależności i model Nano. Przetworzone filmy są dostępne
 do czasu zatrzymania backendu. Oba kontenery zatrzymasz przez `docker compose down`.
 
-### Bez Dockera
+### Bez Dockera (Windows, jedną komendą)
 
-W katalogu `backend/` uruchom serwer w środowisku Pythona z zainstalowanymi
-zależnościami z `requirements.txt` i FFmpeg dostępnym w `PATH`.
+Potrzebne są `.venv` (w `backend/` albo w katalogu głównym) i Node.js
+(`winget install -e --id OpenJS.NodeJS.LTS`). W katalogu głównym uruchom:
 
-```bash
-python web_api.py
+```powershell
+.\uruchom.cmd
 ```
 
-W drugim terminalu przejdź do katalogu `frontend/` i uruchom Vite.
+Skrypt przy pierwszym uruchomieniu doinstaluje brakujące zależności. Potem
+otworzy dwa okna, z backendem (port 8000) i z frontendem, i otworzy przeglądarkę.
+Zamknięcie tych okien zatrzymuje oba serwery.
 
-```bash
-npm ci
-npm run dev
-```
+Ręcznie: w katalogu `backend/` uruchom `python web_api.py`, a w drugim terminalu
+w katalogu `frontend/` polecenia `npm ci` i `npm run dev`.
 
-Otwórz adres podany przez Vite i wybierz **Upload MP4**. Film wynikowy pokazuje
-ramki i procentową pewność detekcji przy pojazdach z aktywnymi sygnałami.
-**Pipeline FPS** mierzy przepustowość analizy wraz z dekodowaniem i kodowaniem
-filmu, a **Active vehicles** liczy pojazdy z aktywnymi sygnałami w bieżącej
-klatce. **Export JSON** zapisuje metrykę FPS i dane dla wszystkich klatek.
+### Analiza na żywo
+
+Wybierz **Upload MP4**. Backend odtwarza film w jego tempie i analizuje go tak
+samo jak `wykryj.cmd --app`, z modelem lamp i Re-ID, jeśli ich pliki są
+w `backend/models/`. Strona pokazuje bieżące klatki z ramkami przy pojazdach
+z aktywnymi sygnałami. Gdy analiza nie nadąża, pomija starsze klatki.
+**Pipeline FPS** to liczba przeanalizowanych klatek na sekundę. **Active
+vehicles** liczy pojazdy z aktywnymi sygnałami w bieżącej klatce. **Pause**,
+**Resume** i **Stop** sterują analizą. **Export JSON** zapisuje dane wszystkich
+przeanalizowanych klatek. Naraz działa jedna analiza: nowy film zastępuje
+poprzedni.
+
+Endpoint `POST /api/analyses` nadal przetwarza cały film naraz i zwraca gotowe
+MP4, ale frontend już z niego nie korzysta.
 
 This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
 

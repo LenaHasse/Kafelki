@@ -736,7 +736,8 @@ def process_video(source, media_path, data_path, detector, *, blue_contrast=Fals
 
 
 def process_live(capture, detector, output, *, blue_contrast, preview=False, beacons=None, reid=None,
-                 stop_event=None, on_frame=None):
+                 stop_event=None, on_frame=None, include_frame_details=False, emergency_only=False,
+                 overlay=True):
     tracker = EmergencyLightTracker(blue_contrast=blue_contrast, beacons=beacons, reid=reid, reid_background=True)
     available = Condition()
     stop = stop_event if stop_event is not None else Event()
@@ -796,14 +797,17 @@ def process_live(capture, detector, output, *, blue_contrast, preview=False, bea
                 "processing_latency_ms": round((time.monotonic() - captured_at) * 1000, 2),
                 **create_output_json(vehicles),
             }
+            if include_frame_details:
+                record["vehicles"] = vehicles
             if output is not None:
                 print(json.dumps(record), file=output, flush=True)
             processed += 1
             last_index = index
 
             if preview or on_frame is not None:
-                annotate(frame, vehicles)
-                draw_json_overlay(frame, record)
+                annotate(frame, vehicles, emergency_only=emergency_only)
+                if overlay:
+                    draw_json_overlay(frame, record)
             if on_frame is not None:
                 on_frame(frame, record)
             if preview:

@@ -1,53 +1,74 @@
 import { useEffect, useRef, useState } from "react";
-import { Upload, FileJson, Siren, Video } from "lucide-react";
+import { Upload, FileJson, Siren, Video, Pause, Play, Square } from "lucide-react";
 import "./App.css";
 
-function frameAtTime(frames, time) {
-    let first = 0;
-    let last = frames.length - 1;
+const STATE_POLL_MS = 250;
+const ACTIVE_STATUSES = new Set(["loading", "running", "paused"]);
 
-    while (first < last) {
-        const middle = Math.ceil((first + last) / 2);
-        if (frames[middle].timestamp_s <= time + 0.000001) first = middle;
-        else last = middle - 1;
+const STATUS_TEXT = {
+    uploading: "Uploading video…",
+    loading: "Loading detectors…",
+    running: "Live analysis",
+    paused: "Paused",
+    finished: "Analysis complete",
+    stopped: "Analysis stopped",
+    error: "Analysis failed",
+};
+
+async function readJson(response) {
+    const data = await response.json().catch(() => null);
+    if (!response.ok) {
+        throw new Error(data?.error ?? "The analysis backend is unavailable. Try again when it is running.");
     }
-
-    return first;
+    return data;
 }
 
 function App() {
     const fileInput = useRef(null);
-    const player = useRef(null);
-    const [video, setVideo] = useState(null);
+    const [videoName, setVideoName] = useState("");
     const [videoError, setVideoError] = useState("");
-    const [unplayableSource, setUnplayableSource] = useState(null);
-    const [analysis, setAnalysis] = useState(null);
-    const [frameIndex, setFrameIndex] = useState(0);
+    const [session, setSession] = useState(null);
+    const [state, setState] = useState(null);
+    const [uploading, setUploading] = useState(false);
+    const [requestError, setRequestError] = useState("");
 
-    const result = analysis?.result;
-    const source = result?.video_url ?? video?.url;
-    const frame = result?.frames[frameIndex];
-    const vehicles = frame?.vehicles ?? [];
-    const activeVehicles = vehicles.filter(vehicle => vehicle.emergency_lights_active).length;
+    const status = uploading ? "uploading" : state?.status;
+    const active = ACTIVE_STATUSES.has(status) || uploading;
+    const hasFrame = (state?.frames_analyzed ?? 0) > 0;
 
+    // Poll the statistics of the newest analysed frame while the video plays.
     useEffect(() => {
-        if (video) {
-            return () => URL.revokeObjectURL(video.url);
-        }
-    }, [video]);
+        if (!session) return;
+        let cancelled = false;
+        let timer;
 
+        async function poll() {
+            try {
+                const data = await readJson(await fetch(`/api/live/${session.id}/state`));
+                if (cancelled) return;
+                setState(data);
+                if (!ACTIVE_STATUSES.has(data.status)) return;
+            } catch (error) {
+                if (cancelled) return;
+                setRequestError(error.message);
+            }
+            timer = setTimeout(poll, STATE_POLL_MS);
+        }
+
+        poll();
+        return () => {
+            cancelled = true;
+            clearTimeout(timer);
+        };
+    }, [session]);
+
+    // Stop the backend when the page closes, so it does not keep analysing for nobody.
     useEffect(() => {
-        const element = player.current;
-        if (!result || !element || !element.requestVideoFrameCallback) return;
-
-        let callbackId = element.requestVideoFrameCallback(updateFrame);
-        function updateFrame(_now, { mediaTime }) {
-            setFrameIndex(frameAtTime(result.frames, mediaTime));
-            callbackId = element.requestVideoFrameCallback(updateFrame);
-        }
-
-        return () => element.cancelVideoFrameCallback(callbackId);
-    }, [result]);
+        if (!session) return;
+        const stop = () => navigator.sendBeacon(`/api/live/${session.id}/stop`);
+        window.addEventListener("pagehide", stop);
+        return () => window.removeEventListener("pagehide", stop);
+    }, [session]);
 
     async function selectVideo(event) {
         const [file] = event.currentTarget.files;
@@ -58,47 +79,62 @@ function App() {
             setVideoError("Choose a video file with the .mp4 extension.");
             return;
         }
-
         if (file.size === 0) {
             setVideoError("The selected MP4 is empty. Choose another file.");
             return;
         }
 
         setVideoError("");
-        setUnplayableSource(null);
-        setFrameIndex(0);
-        setVideo({ name: file.name, url: URL.createObjectURL(file) });
-        setAnalysis({ pending: true });
+        setRequestError("");
+        setVideoName(file.name);
+        setSession(null);
+        setState(null);
+        setUploading(true);
 
         try {
-            const response = await fetch("/api/analyses", {
+            const data = await readJson(await fetch("/api/live", {
                 method: "POST",
                 headers: { "Content-Type": "video/mp4" },
                 body: file,
-            });
-            const data = await response.json().catch(() => null);
-            if (!response.ok || !data?.frames?.length) {
-                throw new Error(data?.error ?? "The analysis backend is unavailable. Try again when it is running.");
-            }
-            setAnalysis({ result: data });
+            }));
+            setSession(data);
         } catch (error) {
-            setAnalysis({ error: error.message });
+            setRequestError(error.message);
+        } finally {
+            setUploading(false);
         }
     }
 
-    function syncFrame(event) {
-        if (result) setFrameIndex(frameAtTime(result.frames, event.currentTarget.currentTime));
+    async function control(action) {
+        try {
+            setState(await readJson(await fetch(`/api/live/${session.id}/${action}`, { method: "POST" })));
+        } catch (error) {
+            setRequestError(error.message);
+        }
     }
 
-    function exportJson() {
-        const { pipeline_fps, frames } = result;
-        const blob = new Blob([JSON.stringify({ pipeline_fps, frames }, null, 2)], { type: "application/json" });
-        const url = URL.createObjectURL(blob);
-        const link = document.createElement("a");
-        link.href = url;
-        link.download = `${video.name.replace(/\.mp4$/i, "")}_vehicles.json`;
-        link.click();
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
+    async function exportJson() {
+        try {
+            const data = await readJson(await fetch(`/api/live/${session.id}/records`));
+            const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+            const url = URL.createObjectURL(blob);
+            const link = document.createElement("a");
+            link.href = url;
+            link.download = `${videoName.replace(/\.mp4$/i, "")}_vehicles.json`;
+            link.click();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+        } catch (error) {
+            setRequestError(error.message);
+        }
+    }
+
+    const error = requestError || state?.error;
+    let details = null;
+    if (hasFrame) {
+        details = `${state.vehicles} vehicles in the current frame · ${state.timestamp_s.toFixed(1)} s`
+            + ` · latency ${Math.round(state.processing_latency_ms)} ms`;
+    } else if (status === "loading") {
+        details = "The first start loads the models and takes a few seconds.";
     }
 
     return (
@@ -115,64 +151,47 @@ function App() {
                 <div className="statistics">
                     <div className="tile mint">
                         <span>Pipeline FPS</span>
-                        <h2>{result ? result.pipeline_fps.toFixed(1) : "—"}</h2>
+                        <h2>{hasFrame ? state.pipeline_fps.toFixed(1) : "—"}</h2>
                     </div>
 
                     <div className="tile yellow">
                         <span>Active vehicles</span>
-                        <h2>{frame ? activeVehicles : "—"}</h2>
+                        <h2>{hasFrame ? state.active_vehicles : "—"}</h2>
                     </div>
 
-                    <div className="tile blue">
+                    <div className={`tile blue${state?.emergency_active ? " alert" : ""}`}>
                         <span>Flashing lights</span>
-                        <h2>{frame ? (frame.emergency_active ? "Yes" : "No") : "—"}</h2>
+                        <h2>{hasFrame ? (state.emergency_active ? "Yes" : "No") : "—"}</h2>
                     </div>
                 </div>
 
                 <div className="video-container">
-                    {source && source !== unplayableSource ? (
-                        <video
-                            key={source}
-                            ref={player}
-                            src={source}
-                            aria-label={video.name}
-                            controls
-                            playsInline
-                            preload="metadata"
-                            onError={() => setUnplayableSource(source)}
-                            onTimeUpdate={event => {
-                                if (!event.currentTarget.requestVideoFrameCallback) syncFrame(event);
-                            }}
-                            onSeeked={syncFrame}
-                        />
+                    {session ? (
+                        <img key={session.id} src={session.stream_url} alt={`Live analysis of ${videoName}`} />
                     ) : (
                         <div className="placeholder">
                             <Video size={48} />
-                            <p>{source ? "Your browser could not play this MP4" : "Upload a video to begin"}</p>
+                            <p>{uploading ? "Uploading video…" : "Upload a video to begin"}</p>
                         </div>
                     )}
                 </div>
-                {video && <p className="video-filename">{video.name}</p>}
+                {videoName && <p className="video-filename">{videoName}</p>}
                 {videoError && <p className="video-error" role="alert">{videoError}</p>}
 
                 <div className="status">
                     <Siren size={30} aria-hidden="true" />
                     <div>
-                        <h3 role="status">
-                            {analysis?.pending ? "Uploading and analyzing video…" :
-                                analysis?.error ? "Analysis failed" :
-                                    result ? "Analysis complete" : "Waiting for analysis"}
-                        </h3>
-                        {analysis?.error && <p className="video-error" role="alert">{analysis.error}</p>}
-                        {result && <p>{vehicles.length} vehicles detected in the current frame</p>}
+                        <h3 role="status">{STATUS_TEXT[status] ?? "Waiting for analysis"}</h3>
+                        {details && <p>{details}</p>}
+                        {error && <p className="video-error" role="alert">{error}</p>}
                     </div>
                 </div>
 
                 <div className="actions">
-                    <button type="button" className="upload-button" disabled={analysis?.pending}
+                    <button type="button" className="upload-button" disabled={uploading}
                         onClick={() => fileInput.current.click()}>
                         <Upload size={20} aria-hidden="true" />
-                        {video ? "Replace MP4" : "Upload MP4"}
+                        {videoName ? "Replace MP4" : "Upload MP4"}
                     </button>
                     <input
                         ref={fileInput}
@@ -182,8 +201,21 @@ function App() {
                         hidden
                     />
 
-                    <button type="button" className="export-button" disabled={!result} onClick={exportJson}>
-                        <FileJson size={20} />
+                    <button type="button" className="control-button"
+                        disabled={!session || !["running", "paused"].includes(status)}
+                        onClick={() => control(status === "paused" ? "resume" : "pause")}>
+                        {status === "paused" ? <Play size={20} aria-hidden="true" /> : <Pause size={20} aria-hidden="true" />}
+                        {status === "paused" ? "Resume" : "Pause"}
+                    </button>
+
+                    <button type="button" className="control-button" disabled={!session || !active}
+                        onClick={() => control("stop")}>
+                        <Square size={20} aria-hidden="true" />
+                        Stop
+                    </button>
+
+                    <button type="button" className="export-button" disabled={!hasFrame} onClick={exportJson}>
+                        <FileJson size={20} aria-hidden="true" />
                         Export JSON
                     </button>
                 </div>

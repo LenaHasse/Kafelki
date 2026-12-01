@@ -6,3 +6,6 @@
 !video_app.py
 !vehicle_reid.py
 !web_api.py
+!models/weights_openvino_model/weights.xml
+!models/weights_openvino_model/weights.bin
+!models/vehicle-reid-0001/osnet_ain_x1_0_vehicle_reid.onnx
