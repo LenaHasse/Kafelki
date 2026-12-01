@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+.test-media/
+/wyniki/
+/filmy/
+.DS_Store
