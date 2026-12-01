@@ -9,7 +9,7 @@ niebieskie lub czerwone światła ostrzegawcze.
 Zbuduj obraz i utwórz katalog na wyniki.
 
 ```bash
-docker build -t kafelki .
+docker build -t kafelki ./backend
 mkdir -p wyniki
 ```
 
@@ -33,7 +33,7 @@ docker run --rm --network none \
 
 ### Windows (PowerShell)
 
-Otwórz terminal w katalogu zawierającym `detect_vehicles.py`. Do przetwarzania
+Otwórz terminal w katalogu `backend/`. Do przetwarzania
 MP4 potrzebny jest FFmpeg. Jeśli masz go już w `.venv\Scripts`, skrypt znajdzie
 go automatycznie. W przeciwnym razie zainstaluj FFmpeg i otwórz nowy terminal,
 żeby odświeżyć `PATH`.
@@ -49,7 +49,7 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-Film uruchomisz jedną komendą. Wyniki trafią do katalogu `wyniki` w projekcie.
+Film uruchomisz jedną komendą. Wyniki trafią do katalogu `backend/wyniki/`.
 
 ```powershell
 .\wykryj.cmd "C:\Filmy\moje nagranie.mp4"
@@ -143,6 +143,8 @@ Jeśli `python` otwiera Microsoft Store, użyj launchera `py` albo podaj pełną
 
 ### Linux i macOS
 
+Otwórz terminal w katalogu `backend/`.
+
 Do zapisu MP4 potrzebny jest FFmpeg z enkoderem `libx264`, dostępny w `PATH`
 (na macOS można go zainstalować przez `brew install ffmpeg`).
 
@@ -193,6 +195,9 @@ przez model mogą zostać pominięte. Migające odbicia mogą dać fałszywy wyn
 
 ## Frontend (React + Vite)
 
+Kod Reacta i konfiguracja Nginx są w `frontend/`. Kod Pythona, testy i modele
+są w `backend/`. Plik `compose.yaml` znajduje się w katalogu głównym.
+
 ### Docker Compose
 
 Uruchom oba kontenery z głównego katalogu repozytorium.
@@ -208,14 +213,14 @@ do czasu zatrzymania backendu. Oba kontenery zatrzymasz przez `docker compose do
 
 ### Bez Dockera
 
-Uruchom backend w środowisku Pythona z zainstalowanymi zależnościami z
-`requirements.txt` i FFmpeg dostępnym w `PATH`.
+W katalogu `backend/` uruchom serwer w środowisku Pythona z zainstalowanymi
+zależnościami z `requirements.txt` i FFmpeg dostępnym w `PATH`.
 
 ```bash
 python web_api.py
 ```
 
-W drugim terminalu uruchom frontend.
+W drugim terminalu przejdź do katalogu `frontend/` i uruchom Vite.
 
 ```bash
 npm ci
