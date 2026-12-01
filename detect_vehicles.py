@@ -4,13 +4,18 @@ import math
 import shutil
 import subprocess
 import sys
+import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Condition, Event, Thread
 from uuid import uuid4
 
 import cv2
 import numpy as np
+
+from beacon_detector import BeaconDetector
 
 
 MODELS = {"nano": "mayaku-n-det-street", "medium": "mayaku-m-det-street"}
@@ -35,6 +40,7 @@ RED_FLASH_CONTRAST = 45
 RED_FLASH_FLOOR = 55
 BLUE_FLASH_CONTRAST = 65
 BLUE_CONTRAST_MIN_PULSES = 3
+BEACON_MAX_AGE_S = 1.0
 
 
 def download_model(variant):
@@ -49,10 +55,10 @@ def download_model(variant):
 
 
 class VehicleDetector:
-    def __init__(self, variant, confidence):
+    def __init__(self, variant, confidence, *, device="CPU"):
         from mayaku import from_pretrained
 
-        self.predict = from_pretrained(download_model(variant), device="cpu")
+        self.predict = from_pretrained(download_model(variant), device=device)
         self.vehicle_labels = {
             index: name for index, name in enumerate(self.predict.class_names)
             if name.strip().casefold() in VEHICLE_CLASSES
@@ -116,6 +122,95 @@ def roof_band(top, height):
     return start, end
 
 
+def match_beacons(detections, vehicle_boxes):
+    matches = {}
+    for beacon in detections:
+        x1, y1, x2, y2 = beacon.box
+        x, y = (x1 + x2) / 2, (y1 + y2) / 2
+        candidates = []
+        for track_id, (left, top, right, bottom) in vehicle_boxes:
+            width, height = right - left, bottom - top
+            start, end = roof_band(top, height)
+            if left <= x < right and start <= y < end:
+                distance = abs(y - top) / height + abs(x - (left + right) / 2) / width
+                candidates.append((distance, track_id))
+        if candidates:
+            _, track_id = min(candidates)
+            previous = matches.get(track_id)
+            if previous is None or beacon.confidence > previous.confidence:
+                matches[track_id] = beacon
+    return matches
+
+
+class BeaconSupport:
+    def __init__(self, detector, interval, *, asynchronous):
+        self.detector = detector
+        self.interval = interval
+        self.executor = ThreadPoolExecutor(max_workers=1) if asynchronous else None
+        self.pending = None
+        self.next_scan = 0.0
+        self.sightings = {}
+
+    def remember(self, detections, boxes, timestamp):
+        boxes_by_id = dict(boxes)
+        for track_id, beacon in match_beacons(detections, boxes).items():
+            left, top, right, bottom = boxes_by_id[track_id]
+            width, height = right - left, bottom - top
+            x1, y1, x2, y2 = beacon.box
+            relative_box = ((x1 - left) / width, (y1 - top) / height, (x2 - left) / width, (y2 - top) / height)
+            previous = self.sightings.get(track_id)
+            if previous is not None and timestamp - previous[0] <= BEACON_MAX_AGE_S and box_iou(previous[2], relative_box) >= 0.3:
+                signal = previous[3]
+            else:
+                signal = ContrastFlashSignal(extreme=None)
+            self.sightings[track_id] = timestamp, beacon, relative_box, signal
+
+    def update(self, frame, vehicles, timestamp):
+        if self.pending is not None and self.pending[0].done():
+            future, boxes, scanned_at = self.pending
+            self.pending = None
+            self.remember(future.result(), boxes, scanned_at)
+
+        if vehicles and self.pending is None and timestamp >= self.next_scan:
+            boxes = [(v["track_id"], v["box_2d"]) for v in vehicles]
+            self.next_scan = timestamp + self.interval
+            if self.executor is None:
+                self.remember(self.detector.detect(frame), boxes, timestamp)
+            else:
+                future = self.executor.submit(self.detector.detect, frame.copy())
+                self.pending = future, boxes, timestamp
+
+        self.sightings = {
+            track_id: sighting for track_id, sighting in self.sightings.items()
+            if timestamp - sighting[0] <= BEACON_MAX_AGE_S
+        }
+        for vehicle in vehicles:
+            sighting = self.sightings.get(vehicle["track_id"])
+            if sighting is None:
+                vehicle["beacon"] = None
+            else:
+                scanned_at, beacon, relative_box, signal = sighting
+                active = signal.update(
+                    beacon_blue_level(frame, vehicle["box_2d"], relative_box), timestamp,
+                    BLUE_FLASH_CONTRAST, 0, BLUE_CONTRAST_MIN_PULSES,
+                )
+                vehicle["beacon"] = {
+                    "class_id": beacon.class_id,
+                    "confidence": round(beacon.confidence, 6),
+                    "age_s": round(timestamp - scanned_at, 3),
+                    "blue_flashing": active,
+                    "box_2d": project_beacon_box(vehicle["box_2d"], relative_box, frame.shape),
+                }
+                colors = vehicle["emergency_light_colors"]
+                if active and "blue" not in colors:
+                    colors.insert(0, "blue")
+                    vehicle["emergency_lights_active"] = True
+
+    def close(self):
+        if self.executor is not None:
+            self.executor.shutdown(cancel_futures=True)
+
+
 def blue_light_regions(frame, box):
     left, top, right, bottom = box
     width, height = right - left, bottom - top
@@ -145,6 +240,42 @@ def blue_light_regions(frame, box):
     return signals
 
 
+def blue_pixel_strength(image):
+    blue, _, red = cv2.split(image.astype(np.int16))
+    difference = blue - red
+    return np.where((blue >= 170) & (difference >= 22), difference, 0)
+
+
+def strong_blue_level(strength):
+    pixels = strength.ravel()
+    return float(np.partition(pixels, -12)[-12:].mean()) if pixels.size >= 12 else 0.0
+
+
+def project_beacon_box(vehicle_box, relative_box, frame_shape):
+    left, top, right, bottom = vehicle_box
+    width, height = right - left, bottom - top
+    x1, y1, x2, y2 = relative_box
+    frame_height, frame_width = frame_shape[:2]
+    return [max(0, round(left + x1 * width)), max(0, round(top + y1 * height)),
+            min(frame_width, round(left + x2 * width)), min(frame_height, round(top + y2 * height))]
+
+
+def beacon_blue_level(frame, vehicle_box, relative_box):
+    left, top, right, bottom = vehicle_box
+    width, height = right - left, bottom - top
+    start, end = roof_band(top, height)
+    x1, y1, x2, y2 = relative_box
+    margin_x = max(2, round((x2 - x1) * width * 0.25))
+    margin_y = max(2, round((y2 - y1) * height * 0.25))
+    x1 = max(left, math.floor(left + x1 * width) - margin_x)
+    x2 = min(right, math.ceil(left + x2 * width) + margin_x)
+    y1 = max(start, math.floor(top + y1 * height) - margin_y)
+    y2 = min(end, math.ceil(top + y2 * height) + margin_y)
+    if x1 >= x2 or y1 >= y2:
+        return 0.0
+    return strong_blue_level(blue_pixel_strength(frame[y1:y2, x1:x2]))
+
+
 def blue_roof_levels(frame, box):
     left, top, right, bottom = box
     width, height = right - left, bottom - top
@@ -152,14 +283,8 @@ def blue_roof_levels(frame, box):
     if start == top or min(width, height) < 15:
         return (0.0,) * len(LIGHT_COLUMNS)
 
-    blue, _, red = cv2.split(frame[start:top, left:right].astype(np.int16))
-    difference = blue - red
-    strength = np.where((blue >= 170) & (difference >= 22), difference, 0)
-    levels = []
-    for first, last in LIGHT_COLUMNS:
-        pixels = strength[:, int(width * first):int(width * last)].ravel()
-        levels.append(float(np.partition(pixels, -12)[-12:].mean()) if pixels.size >= 12 else 0.0)
-    return levels
+    strength = blue_pixel_strength(frame[start:top, left:right])
+    return [strong_blue_level(strength[:, int(width * first):int(width * last)]) for first, last in LIGHT_COLUMNS]
 
 
 def red_roof_levels(frame, box, vehicle_boxes):
@@ -253,10 +378,11 @@ class VehicleTrack:
 
 
 class EmergencyLightTracker:
-    def __init__(self, *, blue_contrast=False):
+    def __init__(self, *, blue_contrast=False, beacons=None):
         self.tracks = {}
         self.next_id = 1
         self.blue_contrast = blue_contrast
+        self.beacons = beacons
 
     def update(self, frame, vehicles, timestamp):
         remove_duplicate_vehicle_boxes(vehicles)
@@ -318,8 +444,45 @@ class EmergencyLightTracker:
             vehicle["emergency_lights_active"] = bool(colors)
             vehicle["emergency_light_colors"] = colors
 
+        if self.beacons is not None:
+            self.beacons.update(frame, vehicles, timestamp)
+
+
+def visible_flash_box(frame, box, colors):
+    left, top, right, bottom = box
+    width, height = right - left, bottom - top
+    start, end = roof_band(top, height)
+    first, last = left + int(width * 0.12), right - int(width * 0.12)
+    if start >= end or first >= last:
+        return None
+
+    blue, green, red = cv2.split(frame[start:end, first:last].astype(np.int16))
+    mask = np.zeros(blue.shape, dtype=np.uint8)
+    if "blue" in colors:
+        mask |= ((blue >= 170) & (blue - red >= 65)).astype(np.uint8)
+    if "red" in colors:
+        mask |= ((red >= 150) & (red - blue >= 12) & (red - green >= 55)).astype(np.uint8)
+    _, _, stats, centers = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    candidates = [i for i in range(1, len(stats)) if stats[i, cv2.CC_STAT_AREA] >= 4]
+    if not candidates:
+        return None
+    best = max(candidates, key=lambda i: stats[i, cv2.CC_STAT_AREA] / (1 + abs(start + centers[i, 1] - top)))
+    x, y, w, h, _ = map(int, stats[best])
+    return [max(first, first + x - 2), max(start, start + y - 2),
+            min(last, first + x + w + 2), min(end, start + y + h + 2)]
+
 
 def annotate(frame, vehicles):
+    lamps = []
+    for vehicle in vehicles:
+        active = vehicle.get("emergency_lights_active", False)
+        beacon = vehicle.get("beacon")
+        lamp_box = beacon.get("box_2d") if beacon is not None else None
+        if lamp_box is None and active:
+            lamp_box = visible_flash_box(frame, vehicle["box_2d"], vehicle.get("emergency_light_colors", []))
+        if lamp_box is not None:
+            lamps.append(lamp_box)
+
     for vehicle in vehicles:
         active = vehicle.get("emergency_lights_active", False)
         color = (255, 130, 0) if active else (0, 220, 100)
@@ -332,6 +495,10 @@ def annotate(frame, vehicles):
             frame, label, (left, max(16, top - 5)),
             cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1, cv2.LINE_AA,
         )
+
+    for left, top, right, bottom in lamps:
+        if left < right and top < bottom:
+            cv2.rectangle(frame, (left, top), (right - 1, bottom - 1), (185, 55, 255), 2)
 
 
 def process_image(source, media_path, data_path, detector):
@@ -346,7 +513,7 @@ def process_image(source, media_path, data_path, detector):
     return 1
 
 
-def process_video(source, media_path, data_path, detector, *, blue_contrast=False):
+def process_video(source, media_path, data_path, detector, *, blue_contrast=False, beacons=None):
     capture = cv2.VideoCapture(str(source))
     try:
         ok, frame = capture.read()
@@ -365,7 +532,7 @@ def process_video(source, media_path, data_path, detector, *, blue_contrast=Fals
             "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(media_path),
         ]
 
-        tracker = EmergencyLightTracker(blue_contrast=blue_contrast)
+        tracker = EmergencyLightTracker(blue_contrast=blue_contrast, beacons=beacons)
         frame_index = 0
         with (
             subprocess.Popen(command, stdin=subprocess.PIPE) as encoder,
@@ -394,11 +561,104 @@ def process_video(source, media_path, data_path, detector, *, blue_contrast=Fals
         capture.release()
 
 
+def process_live(capture, detector, output, *, blue_contrast, preview=False, beacons=None,
+                 stop_event=None, on_frame=None):
+    tracker = EmergencyLightTracker(blue_contrast=blue_contrast, beacons=beacons)
+    available = Condition()
+    stop = stop_event if stop_event is not None else Event()
+    latest = None
+    finished = False
+    read_error = None
+    start = time.monotonic()
+    window = "Kafelki Live"
+
+    def read_frames():
+        nonlocal latest, finished, read_error
+        index = 0
+        try:
+            while not stop.is_set():
+                ok, frame = capture.read()
+                if not ok:
+                    break
+                now = time.monotonic()
+                timestamp = getattr(capture, "timestamp_s", now - start)
+                with available:
+                    latest = (index, now, timestamp, frame)
+                    index += 1
+                    available.notify()
+        except Exception as error:
+            read_error = error
+        finally:
+            with available:
+                finished = True
+                available.notify()
+            capture.release()
+
+    reader = Thread(target=read_frames, daemon=True)
+    reader.start()
+    processed = 0
+    last_index = -1
+    try:
+        while True:
+            with available:
+                available.wait_for(lambda: latest is not None or finished or stop.is_set(), timeout=0.1)
+                if stop.is_set():
+                    return processed
+                if latest is None:
+                    if not finished:
+                        continue
+                    if read_error is not None:
+                        raise read_error
+                    return processed
+                index, captured_at, timestamp, frame = latest
+                latest = None
+
+            vehicles = detector.detect(frame)
+            tracker.update(frame, vehicles, timestamp)
+            record = {
+                "frame_index": index,
+                "timestamp_s": round(timestamp, 6),
+                "skipped_frames": index - last_index - 1,
+                "processing_latency_ms": round((time.monotonic() - captured_at) * 1000, 2),
+                "vehicles": vehicles,
+            }
+            if output is not None:
+                print(json.dumps(record), file=output, flush=True)
+            processed += 1
+            last_index = index
+
+            if preview or on_frame is not None:
+                annotate(frame, vehicles)
+            if on_frame is not None:
+                on_frame(frame, record)
+            if preview:
+                cv2.imshow(window, frame)
+                if (cv2.waitKey(1) & 0xFF) in (27, ord("q")):
+                    return processed
+    finally:
+        stop.set()
+        reader.join(timeout=3.5)
+        if beacons is not None:
+            beacons.close()
+        if preview and processed:
+            cv2.destroyAllWindows()
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Wykrywanie pojazdów na zdjęciu lub w MP4.")
-    parser.add_argument("input", type=Path, help="Ścieżka do zdjęcia lub MP4")
+    parser = argparse.ArgumentParser(description="Wykrywanie pojazdów na zdjęciu, w MP4 lub na żywo.")
+    parser.add_argument("input", nargs="?", type=Path, help="Ścieżka do zdjęcia lub MP4")
+    parser.add_argument("--app", action="store_true", help="Otwórz okno i analizuj MP4 w trakcie odtwarzania")
+    live = parser.add_mutually_exclusive_group()
+    live.add_argument("--camera", type=int, help="Numer lokalnej kamery, np. 0")
+    live.add_argument("--stream", help="Adres strumienia, np. RTSP")
+    parser.add_argument("--preview", action="store_true", help="Pokaż okno w trybie live (wymaga OpenCV z GUI)")
+    parser.add_argument("--device", choices=("CPU", "GPU"), type=str.upper, help="Urządzenie OpenVINO")
     parser.add_argument("--model", choices=MODELS, default="nano")
     parser.add_argument("--conf", type=float, default=0.4, help="Próg pewności od 0 do 1")
+    parser.add_argument("--beacon-model", type=Path, help="Eksport OpenVINO (.xml) wytrenowanego detektora lamp")
+    parser.add_argument("--beacon-device", choices=("CPU", "GPU"), type=str.upper, default="CPU", help="Urządzenie OpenVINO dla detektora lamp")
+    parser.add_argument("--beacon-conf", type=float, default=0.25, help="Próg pewności detektora lamp")
+    parser.add_argument("--beacon-interval", type=float, default=0.4, help="Odstęp w sekundach między uruchomieniami detektora lamp")
     parser.add_argument("--output-dir", type=Path, default=Path("wyniki"))
     parser.add_argument(
         "--blue-contrast", action=argparse.BooleanOptionalAction, default=True,
@@ -406,15 +666,111 @@ def main():
     )
     args = parser.parse_args()
 
+    live_mode = args.camera is not None or args.stream is not None
+    app_mode = args.app or (not live_mode and args.input is None)
+    if live_mode and (args.input is not None or app_mode):
+        parser.error("Podaj plik, użyj --app albo wybierz jedno źródło live (--camera lub --stream).")
+    if app_mode and args.input is not None and args.input.suffix.lower() != ".mp4":
+        parser.error("Aplikacja odtwarza filmy MP4.")
+    if not 0 <= args.conf <= 1:
+        parser.error("--conf musi mieścić się w zakresie od 0 do 1.")
+    if not 0 <= args.beacon_conf <= 1 or not 0 < args.beacon_interval <= BEACON_MAX_AGE_S:
+        parser.error("--beacon-conf musi wynosić od 0 do 1, a --beacon-interval od ponad 0 do 1 s.")
+    if args.beacon_model is not None:
+        if args.beacon_model.suffix.lower() != ".xml" or not args.beacon_model.is_file():
+            parser.error("--beacon-model wymaga pliku .xml z eksportu OpenVINO YOLO26.")
+        if not live_mode and not app_mode and args.input.suffix.lower() != ".mp4":
+            parser.error("--beacon-model wymaga filmu lub źródła live.")
+    if args.camera is not None and args.camera < 0:
+        parser.error("Numer kamery musi być nieujemny.")
+    if args.preview and not live_mode:
+        parser.error("--preview wymaga źródła live.")
+    if args.preview:
+        ui_framework = getattr(cv2, "currentUIFramework", None)
+        if ui_framework is not None and not ui_framework():
+            parser.error("Podgląd wymaga OpenCV z GUI. Tryb live bez --preview wypisuje JSONL.")
+
+    if app_mode:
+        from video_app import run_video_app
+
+        def make_detectors():
+            from openvino import Core
+
+            device = args.device
+            if device is None:
+                available = Core().available_devices
+                device = "GPU" if any(name.split(".", 1)[0] == "GPU" for name in available) else "CPU"
+            vehicle_detector = VehicleDetector(args.model, args.conf, device=device)
+            model_path = args.beacon_model
+            if model_path is None:
+                candidate = Path(__file__).resolve().parent / "models" / "weights_openvino_model" / "weights.xml"
+                if candidate.is_file():
+                    model_path = candidate
+            lamp_detector = (
+                BeaconDetector(model_path, device=args.beacon_device, confidence=args.beacon_conf)
+                if model_path is not None else None
+            )
+            return vehicle_detector, lamp_detector
+
+        def analyze(capture, detectors, stop, on_frame):
+            vehicle_detector, lamp_detector = detectors
+            beacons = (
+                BeaconSupport(lamp_detector, args.beacon_interval, asynchronous=True)
+                if lamp_detector is not None else None
+            )
+            return process_live(
+                capture, vehicle_detector, None, blue_contrast=args.blue_contrast,
+                beacons=beacons, stop_event=stop, on_frame=on_frame,
+            )
+
+        try:
+            run_video_app(args.input, make_detectors, analyze)
+            return 0
+        except Exception as error:
+            print(f"Błąd aplikacji: {error}", file=sys.stderr)
+            return 1
+
+    args.device = args.device or "CPU"
+    if live_mode:
+        try:
+            print(f"Ładowanie Mayaku Street ({args.model}, OpenVINO INT8 na {args.device})...", file=sys.stderr, flush=True)
+            detector = VehicleDetector(args.model, args.conf, device=args.device)
+            beacon_detector = (
+                BeaconDetector(args.beacon_model, device=args.beacon_device, confidence=args.beacon_conf)
+                if args.beacon_model is not None else None
+            )
+            if args.camera is not None:
+                capture = cv2.VideoCapture(args.camera)
+            else:
+                capture = cv2.VideoCapture(args.stream, cv2.CAP_FFMPEG, [
+                    cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 5000,
+                    cv2.CAP_PROP_READ_TIMEOUT_MSEC, 3000,
+                ])
+            if not capture.isOpened():
+                capture.release()
+                raise OSError("Nie można otworzyć źródła live.")
+            beacons = (
+                BeaconSupport(beacon_detector, args.beacon_interval, asynchronous=True)
+                if beacon_detector is not None else None
+            )
+            count = process_live(
+                capture, detector, sys.stdout, blue_contrast=args.blue_contrast, preview=args.preview, beacons=beacons
+            )
+            if not count:
+                raise OSError("Źródło live nie dostarczyło żadnej klatki.")
+            return 0
+        except KeyboardInterrupt:
+            return 130
+        except Exception as error:
+            print(f"Błąd: {error}", file=sys.stderr)
+            return 1
+
     source = args.input.expanduser()
     extension = source.suffix.lower()
     if not source.is_file():
         parser.error(f"Brak pliku: {source}")
     if extension != ".mp4" and extension not in IMAGE_EXTENSIONS:
         parser.error("Podaj zdjęcie (np. JPG, PNG, WebP) lub plik MP4.")
-    if not 0 <= args.conf <= 1:
-        parser.error("--conf musi mieścić się w zakresie od 0 do 1.")
-
     is_video = extension == ".mp4"
     if is_video and shutil.which("ffmpeg") is None:
         parser.error("Zapis MP4 wymaga FFmpeg z enkoderem libx264. Użyj Dockera lub zainstaluj FFmpeg.")
@@ -427,8 +783,15 @@ def main():
         for path in (media_path, data_path):
             if path.exists() or path.is_symlink():
                 raise FileExistsError(f"Plik już istnieje: {path}. Użyj innego --output-dir.")
-        print(f"Ładowanie Mayaku Street ({args.model}, OpenVINO INT8 na CPU)...", flush=True)
-        detector = VehicleDetector(args.model, args.conf)
+        print(f"Ładowanie Mayaku Street ({args.model}, OpenVINO INT8 na {args.device})...", flush=True)
+        detector = VehicleDetector(args.model, args.conf, device=args.device)
+        beacons = (
+            BeaconSupport(
+                BeaconDetector(args.beacon_model, device=args.beacon_device, confidence=args.beacon_conf),
+                args.beacon_interval, asynchronous=False,
+            )
+            if args.beacon_model is not None else None
+        )
         output_dir.mkdir(parents=True, exist_ok=True)
         # Windows keeps the files' permissions when they are renamed.
         staging_dir = output_dir / f".kafelki-{uuid4().hex}"
@@ -438,7 +801,7 @@ def main():
         try:
             if is_video:
                 frame_count = process_video(
-                    source, staged_media, staged_data, detector, blue_contrast=args.blue_contrast
+                    source, staged_media, staged_data, detector, blue_contrast=args.blue_contrast, beacons=beacons
                 )
             else:
                 frame_count = process_image(source, staged_media, staged_data, detector)

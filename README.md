@@ -58,6 +58,63 @@ Film uruchomisz jedną komendą. Wyniki trafią do katalogu `wyniki` w projekcie
 Domyślnie program wykrywa niebieskie błyski na podstawie zmian kontrastu nad
 dachem pojazdu. Do porównań z wcześniejszym trybem użyj `--no-blue-contrast`.
 
+#### Okno z analizą podczas odtwarzania
+
+Uruchom aplikację bez argumentów i wybierz film albo podaj MP4 od razu.
+
+```powershell
+.\wykryj.cmd
+.\wykryj.cmd --app ".\filmy\KolumnaAlarmowa.mp4"
+```
+
+Okno odtwarza film z jego nominalną liczbą klatek na sekundę i nanosi wyniki
+analizy na bieżąco. Różowa ramka obrysowuje lampę znalezioną przez model albo
+widoczny błysk przypisany do aktywnych kogutów. Okno domyślnie ładuje
+`models/weights_openvino_model/weights.xml`, jeśli ten eksport jest dostępny.
+Podgląd używa Tkintera i działa z `opencv-python-headless`. Odtwarzanie jest
+bez dźwięku. Gdy przetwarzanie nie nadąża, podgląd pokazuje najnowszy wynik.
+
+#### Praca na żywo
+
+Podaj numer kamery lokalnej albo adres strumienia RTSP. Opcja `--device GPU`
+wybiera GPU dostępne w OpenVINO. Bez tej opcji program używa CPU.
+
+```powershell
+.\wykryj.cmd --camera 0 --device GPU
+.\wykryj.cmd --stream "rtsp://adres-kamery/sciezka" --device GPU
+```
+
+Tryb live wypisuje jeden rekord JSONL na przetworzoną klatkę i nie zapisuje MP4.
+Jeśli przetwarzanie nie nadąża, wybiera najnowszą odczytaną klatkę. Pole
+`skipped_frames` pokazuje liczbę pominiętych klatek od poprzedniego rekordu,
+a `processing_latency_ms` czas od odczytu klatki przez OpenCV do gotowej detekcji.
+Ten pomiar nie obejmuje opóźnienia kamery ani sieci. `Ctrl+C` kończy przetwarzanie.
+Opcja `--preview` dodaje okno z oznaczeniami w środowisku z OpenCV obsługującym GUI.
+Pakiet `opencv-python-headless` z `requirements.txt` działa w trybie JSONL.
+
+#### Opcjonalny model lamp ostrzegawczych
+
+Jeśli masz `models/weights_openvino_model/weights.xml` i odpowiadający mu plik
+`weights.bin`, uruchom analizę z dodatkowym detektorem lamp.
+
+```powershell
+.\wykryj.cmd ".\filmy\KolumnaAlarmowa.mp4" --device GPU --beacon-model ".\models\weights_openvino_model\weights.xml" --output-dir ".\wyniki\model-kogutow"
+```
+
+Tej samej opcji `--beacon-model` można użyć z `--camera` i `--stream`. Domyślnie
+detektor lamp działa na CPU co około `0.4` s, w tle w trybie live. Po dopasowaniu
+lampy do dachu pojazdu kod mierzy niebieskie błyski również w miejscu lampy.
+Dotychczasowe reguły kontrastu działają także dla pojazdów bez dopasowania.
+Pole `beacon` w JSONL zawiera klasę lampy, pewność, wiek detekcji i informację
+`blue_flashing` o potwierdzeniu błysków w obszarze lampy.
+
+Wagi YOLO26 `.pt` wyeksportuj do statycznego OpenVINO z pakietem Ultralytics.
+Pakiet jest potrzebny do eksportu. Skrypt do analizy ładuje już gotowe pliki IR.
+
+```powershell
+yolo export model=models/weights.pt format=openvino imgsz=640 half=True
+```
+
 Jeśli masz Pythona 3.14, możesz użyć `py -3.14` w poleceniu tworzącym środowisko.
 Jeśli `python` otwiera Microsoft Store, użyj launchera `py` albo podaj pełną
 ścieżkę do zainstalowanego `python.exe`.

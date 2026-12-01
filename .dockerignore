@@ -2,3 +2,5 @@
 !Dockerfile
 !requirements.txt
 !detect_vehicles.py
+!beacon_detector.py
+!video_app.py

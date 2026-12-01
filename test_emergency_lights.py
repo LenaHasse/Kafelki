@@ -1,12 +1,92 @@
+import io
+import json
 import unittest
+from threading import Event
 from unittest.mock import patch
 
 import numpy as np
 
-from detect_vehicles import EmergencyLightTracker, red_roof_levels
+from beacon_detector import BeaconDetection
+from detect_vehicles import BeaconSupport, EmergencyLightTracker, annotate, process_live, red_roof_levels
 
 
 class EmergencyLightTrackerTest(unittest.TestCase):
+    def test_pink_rectangles_mark_model_beacon_and_visible_flash(self):
+        frame = np.zeros((90, 170, 3), dtype=np.uint8)
+        frame[26:32, 112:120] = (255, 40, 0)
+        vehicles = [
+            {"box_2d": [10, 30, 70, 80], "confidence": 0.9, "track_id": 1,
+             "beacon": {"box_2d": [26, 22, 47, 28]}},
+            {"box_2d": [90, 30, 150, 80], "track_id": 2, "emergency_lights_active": True,
+             "emergency_light_colors": ["blue"]},
+        ]
+        annotate(frame, vehicles)
+        pink = np.all(frame == (185, 55, 255), axis=2)
+        self.assertTrue(pink[22, 26])
+        self.assertTrue(pink[24:34, 109:122].any())
+
+    def test_beacon_confirmation_belongs_to_one_vehicle_and_expires(self):
+        lamp = BeaconDetection((44, 35, 54, 41), 0.9, 3)
+        vehicle_boxes = [(10, [20, 38, 78, 91]), (11, [45, 37, 103, 90])]
+        scanner = BeaconSupport(None, 0.4, asynchronous=False)
+        scanner.remember([lamp], vehicle_boxes, 0.0)
+        scanner.next_scan = 2.0
+
+        def detect_vehicles():
+            return [
+                {"track_id": track_id, "box_2d": box, "emergency_lights_active": active,
+                 "emergency_light_colors": ["blue"] if active else []}
+                for (track_id, box), active in zip(vehicle_boxes, (False, True), strict=True)
+            ]
+
+        for index in range(7):
+            vehicles = detect_vehicles()
+            frame = np.zeros((120, 120, 3), dtype=np.uint8)
+            if index in (1, 3, 5):
+                frame[38:41, 44:54] = (255, 40, 0)
+            scanner.update(frame, vehicles, index * 0.1)
+            self.assertEqual(vehicles[0]["beacon"]["class_id"], 3)
+            self.assertIsNone(vehicles[1]["beacon"])
+            self.assertEqual([v["emergency_lights_active"] for v in vehicles], [index >= 5, True])
+
+        vehicles = detect_vehicles()
+        scanner.update(frame, vehicles, 1.01)
+        self.assertTrue(all(v["beacon"] is None for v in vehicles))
+
+    def test_live_processing_replaces_waiting_frames_with_the_latest(self):
+        detecting = Event()
+        source_ended = Event()
+
+        class Capture:
+            next_index = 0
+
+            def read(self):
+                index = self.next_index
+                self.next_index += 1
+                if index == 1:
+                    detecting.wait(timeout=2)
+                if index == 4:
+                    source_ended.set()
+                    return False, None
+                return True, index
+
+            def release(self):
+                pass
+
+        class Detector:
+            def detect(self, frame):
+                if frame == 0:
+                    detecting.set()
+                    source_ended.wait(timeout=2)
+                return []
+
+        output = io.StringIO()
+        count = process_live(Capture(), Detector(), output, blue_contrast=True)
+        records = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual(count, 2)
+        self.assertEqual([r["frame_index"] for r in records], [0, 3])
+        self.assertEqual([r["skipped_frames"] for r in records], [0, 2])
+
     @patch("detect_vehicles.FLASH_MIN_PULSES", 3)
     def test_only_repeated_blue_flashes_activate_the_matching_track(self):
         tracker = EmergencyLightTracker()
