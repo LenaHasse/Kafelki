@@ -474,14 +474,22 @@ def visible_flash_box(frame, box, colors):
 
 def annotate(frame, vehicles):
     lamps = []
+
     for vehicle in vehicles:
         active = vehicle.get("emergency_lights_active", False)
         beacon = vehicle.get("beacon")
         lamp_box = beacon.get("box_2d") if beacon is not None else None
+
         if lamp_box is None and active:
-            lamp_box = visible_flash_box(frame, vehicle["box_2d"], vehicle.get("emergency_light_colors", []))
+            lamp_box = visible_flash_box(
+                frame,
+                vehicle["box_2d"],
+                vehicle.get("emergency_light_colors", [])
+            )
+
         if lamp_box is not None:
             lamps.append(lamp_box)
+
 
     for vehicle in vehicles:
         active = vehicle.get("emergency_lights_active", False)
@@ -500,6 +508,38 @@ def annotate(frame, vehicles):
         if left < right and top < bottom:
             cv2.rectangle(frame, (left, top), (right - 1, bottom - 1), (185, 55, 255), 2)
 
+def draw_json_overlay(frame, record):
+    emergency = record.get("emergency_active", False)
+    vehicles = record.get("vehicles", [])
+
+    color = (0, 0, 255) if emergency else (0, 220, 100)
+
+    lines = [
+        f"Emergency active: {'YES' if emergency else 'NO'}",
+        f"Vehicles detected: {len(vehicles)}",
+    ]
+
+    for i, vehicle in enumerate(vehicles):
+        lights = vehicle.get("emergency_lights_active", False)
+
+        lines.append(
+            f"Vehicle {i + 1}: confidence {vehicle['confidence']:.2f}"
+        )
+
+    x, y = 20, 35
+
+    for line in lines:
+        cv2.putText(
+            frame,
+            line,
+            (x, y),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.65,
+            color,
+            2,
+            cv2.LINE_AA,
+        )
+        y += 30
 
 def process_image(source, media_path, data_path, detector):
     frame = cv2.imread(str(source))
@@ -509,8 +549,26 @@ def process_image(source, media_path, data_path, detector):
     annotate(frame, vehicles)
     if not cv2.imwrite(str(media_path), frame):
         raise OSError("Nie udało się zapisać obrazu wynikowego.")
-    data_path.write_text(json.dumps({"vehicles": vehicles}, indent=2) + "\n", encoding="utf-8")
+    data_path.write_text(
+        json.dumps(create_output_json(vehicles), indent=2) + "\n",
+        encoding="utf-8"
+    )
     return 1
+
+def create_output_json(vehicles):
+    return {
+        "emergency_active": any(
+            vehicle.get("emergency_lights_active", False)
+            for vehicle in vehicles
+        ),
+        "vehicles": [
+            {
+                "confidence": vehicle["confidence"],
+                "box_2d": vehicle["box_2d"],
+            }
+            for vehicle in vehicles
+        ],
+    }
 
 
 def process_video(source, media_path, data_path, detector, *, blue_contrast=False, beacons=None):
@@ -546,11 +604,7 @@ def process_video(source, media_path, data_path, detector, *, blue_contrast=Fals
                 tracker.update(frame, vehicles, timestamp)
                 annotate(frame, vehicles)
                 encoder.stdin.write(frame.tobytes())
-                record = {
-                    "frame_index": frame_index,
-                    "timestamp_s": round(timestamp, 6),
-                    "vehicles": vehicles,
-                }
+                record = create_output_json(vehicles)
                 data_file.write(json.dumps(record) + "\n")
                 frame_index += 1
                 ok, frame = capture.read()
@@ -620,7 +674,7 @@ def process_live(capture, detector, output, *, blue_contrast, preview=False, bea
                 "timestamp_s": round(timestamp, 6),
                 "skipped_frames": index - last_index - 1,
                 "processing_latency_ms": round((time.monotonic() - captured_at) * 1000, 2),
-                "vehicles": vehicles,
+                **create_output_json(vehicles),
             }
             if output is not None:
                 print(json.dumps(record), file=output, flush=True)
@@ -629,6 +683,7 @@ def process_live(capture, detector, output, *, blue_contrast, preview=False, bea
 
             if preview or on_frame is not None:
                 annotate(frame, vehicles)
+                draw_json_overlay(frame, record)
             if on_frame is not None:
                 on_frame(frame, record)
             if preview:
