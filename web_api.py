@@ -29,6 +29,11 @@ def upload_too_large(_error):
     return {"error": "The MP4 exceeds the 512 MiB upload limit."}, 413
 
 
+@app.get("/api/health")
+def health():
+    return {"status": "ok"}
+
+
 @app.post("/api/analyses")
 def analyze_video():
     if request.mimetype != "video/mp4":

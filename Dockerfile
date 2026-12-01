@@ -1,4 +1,4 @@
-FROM python:3.12-slim-bookworm
+FROM python:3.12-slim-bookworm AS runtime
 
 ENV PYTHONUNBUFFERED=1 \
     HF_HOME=/opt/huggingface
@@ -13,7 +13,19 @@ RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu 
     && pip install --no-cache-dir -r requirements.txt
 
 COPY detect_vehicles.py beacon_detector.py video_app.py vehicle_reid.py ./
-RUN python -c "from detect_vehicles import download_model; download_model('nano'); download_model('medium')"
+RUN python -c "from detect_vehicles import download_model; download_model('nano')"
+
+FROM runtime AS web
+RUN pip install --no-cache-dir 'gunicorn>=23,<26' \
+    && useradd --create-home --uid 10001 kafelki
+COPY web_api.py ./
+ENV HF_HUB_OFFLINE=1
+USER kafelki
+EXPOSE 8000
+CMD ["gunicorn", "--bind", "0.0.0.0:8000", "--workers", "1", "--threads", "4", "web_api:app"]
+
+FROM runtime AS cli
+RUN python -c "from detect_vehicles import download_model; download_model('medium')"
 ENV HF_HUB_OFFLINE=1
 
 WORKDIR /data

@@ -5,3 +5,14 @@
 !beacon_detector.py
 !video_app.py
 !vehicle_reid.py
+!web_api.py
+!Dockerfile.frontend
+!nginx.conf
+!package.json
+!package-lock.json
+!vite.config.js
+!index.html
+!src/
+!src/**
+!public/
+!public/**

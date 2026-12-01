@@ -193,6 +193,21 @@ przez model mogą zostać pominięte. Migające odbicia mogą dać fałszywy wyn
 
 ## Frontend (React + Vite)
 
+### Docker Compose
+
+Uruchom oba kontenery z głównego katalogu repozytorium.
+
+```bash
+docker compose up --build -d
+```
+
+Otwórz [http://127.0.0.1:8080](http://127.0.0.1:8080). Frontend udostępnia
+stronę i przekazuje żądania `/api/` do kontenera z detektorem. Pierwsze
+budowanie pobiera zależności i model Nano. Przetworzone filmy są dostępne
+do czasu zatrzymania backendu. Oba kontenery zatrzymasz przez `docker compose down`.
+
+### Bez Dockera
+
 Uruchom backend w środowisku Pythona z zainstalowanymi zależnościami z
 `requirements.txt` i FFmpeg dostępnym w `PATH`.
 
@@ -203,7 +218,7 @@ python web_api.py
 W drugim terminalu uruchom frontend.
 
 ```bash
-npm install
+npm ci
 npm run dev
 ```
 
