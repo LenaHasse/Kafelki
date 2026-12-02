@@ -1,0 +1,7 @@
+# NPU Intela (Core Ultra). Dokładany przez ./run-intel.sh, gdy na gospodarzu istnieje /dev/accel.
+services:
+  backend:
+    devices:
+      - /dev/accel:/dev/accel
+    group_add:
+      - "${ACCEL_GID:?Uruchom przez ./run-intel.sh albo ustaw ACCEL_GID}"

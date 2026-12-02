@@ -1,0 +1,8 @@
+# iGPU Intela: dekodowanie wideo (VA) i OpenVINO GPU. Dokładany przez ./run-intel.sh.
+services:
+  backend:
+    devices:
+      - /dev/dri:/dev/dri
+    group_add:
+      # Grupa gospodarza, do której należy /dev/dri/renderD128. run-intel.sh ustawia ją sam.
+      - "${RENDER_GID:?Uruchom przez ./run-intel.sh albo ustaw RENDER_GID}"

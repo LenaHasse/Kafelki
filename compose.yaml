@@ -1,18 +1,27 @@
+# Bazowa konfiguracja: działa na każdym komputerze, modele liczą na CPU.
+# Na Intelu z iGPU i NPU uruchamiaj przez ./run-intel.sh, który dokłada compose.intel.yaml i compose.npu.yaml.
 services:
   backend:
     build:
       context: ./backend
       target: web
+    restart: unless-stopped
+    environment:
+      # CPU, GPU albo NPU. ./run-intel.sh diagnose podpowiada najszybsze; zapisz je w pliku .env.
+      KAFELKI_DEVICE: ${KAFELKI_DEVICE:-CPU}
+      KAFELKI_BEACON_DEVICE: ${KAFELKI_BEACON_DEVICE:-CPU}
+      KAFELKI_REID_DEVICE: ${KAFELKI_REID_DEVICE:-CPU}
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=2).close()"]
       interval: 5s
       timeout: 3s
-      retries: 6
-      start_period: 15s
+      retries: 12
+      start_period: 30s
 
   frontend:
     build:
       context: ./frontend
+    restart: unless-stopped
     depends_on:
       backend:
         condition: service_healthy

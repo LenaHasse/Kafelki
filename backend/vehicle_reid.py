@@ -18,7 +18,7 @@ IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(1, 3, 1
 
 
 class VehicleAppearanceModel:
-    def __init__(self, path):
+    def __init__(self, path, device="CPU"):
         from openvino import Core, PartialShape
 
         core = Core()
@@ -29,7 +29,9 @@ class VehicleAppearanceModel:
         model.reshape(shape)
         if tuple(model.output(0).shape) != (1, 512):
             raise ValueError("Vehicle Re-ID wymaga modelu zwracającego 512 cech wyglądu.")
-        self.model = core.compile_model(model, "CPU", {"INFERENCE_NUM_THREADS": 1})
+        # On the CPU one thread is enough and leaves the cores to the vehicle detector.
+        config = {"INFERENCE_NUM_THREADS": 1} if device == "CPU" else {}
+        self.model = core.compile_model(model, device, config)
 
     def encode(self, frame, box):
         left, top, right, bottom = box

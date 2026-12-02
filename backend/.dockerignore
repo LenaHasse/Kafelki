@@ -9,3 +9,7 @@
 !models/weights_openvino_model/weights.xml
 !models/weights_openvino_model/weights.bin
 !models/vehicle-reid-0001/osnet_ain_x1_0_vehicle_reid.onnx
+!diagnose.py
+!dlstreamer_pipeline.py
+!kafelki_gva.py
+!test_emergency_lights.py

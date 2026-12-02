@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 from collections import deque
 from functools import cache
@@ -28,18 +29,24 @@ BEACON_MODEL = MODELS / "weights_openvino_model" / "weights.xml"
 REID_MODEL = MODELS / "vehicle-reid-0001" / "osnet_ain_x1_0_vehicle_reid.onnx"
 BEACON_INTERVAL_S = 0.4
 JPEG_QUALITY = 80
+# OpenVINO devices for each model (CPU, GPU or NPU). `diagnose.py` measures which is fastest.
+VEHICLE_DEVICE = os.environ.get("KAFELKI_DEVICE", "CPU")
+BEACON_DEVICE = os.environ.get("KAFELKI_BEACON_DEVICE", "CPU")
+REID_DEVICE = os.environ.get("KAFELKI_REID_DEVICE", "CPU")
 
 
 @cache
 def vehicle_detector():
-    return VehicleDetector("nano", 0.4, device="CPU")
+    return VehicleDetector("nano", 0.4, device=VEHICLE_DEVICE)
 
 
 @cache
 def live_detectors():
     """The same models as `detect_vehicles.py --app`; the optional ones load when their files exist."""
-    lamps = BeaconDetector(BEACON_MODEL, device="CPU", confidence=0.25) if BEACON_MODEL.is_file() else None
-    reid = VehicleReID(VehicleAppearanceModel(REID_MODEL)) if REID_MODEL.is_file() else None
+    lamps = (
+        BeaconDetector(BEACON_MODEL, device=BEACON_DEVICE, confidence=0.25) if BEACON_MODEL.is_file() else None
+    )
+    reid = VehicleReID(VehicleAppearanceModel(REID_MODEL, REID_DEVICE)) if REID_MODEL.is_file() else None
     return vehicle_detector(), lamps, reid
 
 
@@ -204,7 +211,10 @@ def upload_too_large(_error):
 
 @app.get("/api/health")
 def health():
-    return {"status": "ok"}
+    return {
+        "status": "ok",
+        "devices": {"vehicles": VEHICLE_DEVICE, "beacons": BEACON_DEVICE, "reid": REID_DEVICE},
+    }
 
 
 @app.post("/api/analyses")

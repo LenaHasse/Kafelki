@@ -833,16 +833,18 @@ def main():
     live.add_argument("--camera", type=int, help="Numer lokalnej kamery, np. 0")
     live.add_argument("--stream", help="Adres strumienia, np. RTSP")
     parser.add_argument("--preview", action="store_true", help="Pokaż okno w trybie live (wymaga OpenCV z GUI)")
-    parser.add_argument("--device", choices=("CPU", "GPU"), type=str.upper, help="Urządzenie OpenVINO")
+    parser.add_argument("--device", choices=("CPU", "GPU", "NPU"), type=str.upper, help="Urządzenie OpenVINO")
     parser.add_argument("--model", choices=MODELS, default="nano")
     parser.add_argument("--conf", type=float, default=0.4, help="Próg pewności od 0 do 1")
     parser.add_argument("--beacon-model", type=Path, help="Eksport OpenVINO (.xml) wytrenowanego detektora lamp")
-    parser.add_argument("--beacon-device", choices=("CPU", "GPU"), type=str.upper, default="CPU", help="Urządzenie OpenVINO dla detektora lamp")
+    parser.add_argument("--beacon-device", choices=("CPU", "GPU", "NPU"), type=str.upper, default="CPU", help="Urządzenie OpenVINO dla detektora lamp")
     parser.add_argument("--beacon-conf", type=float, default=0.25, help="Próg pewności detektora lamp")
     parser.add_argument("--beacon-interval", type=float, default=0.4, help="Odstęp w sekundach między uruchomieniami detektora lamp")
     parser.add_argument("--vehicle-reid", action=argparse.BooleanOptionalAction,
                         help="Odzyskuj ID pojazdów po zniknięciu lub zmianie ujęcia (domyślnie w aplikacji)")
     parser.add_argument("--reid-model", type=Path, help="Ścieżka do modelu Vehicle Re-ID (.onnx)")
+    parser.add_argument("--reid-device", choices=("CPU", "GPU", "NPU"), type=str.upper, default="CPU",
+                        help="Urządzenie OpenVINO dla modelu Vehicle Re-ID")
     parser.add_argument("--output-dir", type=Path, default=Path("wyniki"))
     parser.add_argument(
         "--blue-contrast", action=argparse.BooleanOptionalAction, default=True,
@@ -885,7 +887,7 @@ def main():
             parser.error("Podgląd wymaga OpenCV z GUI. Tryb live bez --preview wypisuje JSONL.")
 
     def load_reid():
-        return VehicleReID(VehicleAppearanceModel(reid_path)) if enable_reid else None
+        return VehicleReID(VehicleAppearanceModel(reid_path, args.reid_device)) if enable_reid else None
 
     if app_mode:
         from video_app import run_video_app

@@ -29,6 +29,62 @@ docker run --rm --network none \
   kafelki /input/nagranie.mp4 --model medium --conf 0.5
 ```
 
+## Docker na Intel Core Ultra (iGPU, NPU, DL Streamer)
+
+Obraz backendu bazuje na `intel/dlstreamer:2026.2.0-ubuntu24`. Zawiera on
+OpenVINO z obsługą CPU, GPU i NPU, sterowniki iGPU i NPU, sprzętowe dekodowanie
+wideo (VA) oraz elementy DL Streamera. Na Linuxie Docker nie spowalnia obliczeń.
+iGPU i NPU trafiają do kontenera bezpośrednio.
+
+Na komputerze z Ubuntu potrzebne są Docker (`sudo apt install docker.io
+docker-compose-v2 docker-buildx`) i sterowniki jądra: `/dev/dri/renderD128` dla
+iGPU oraz `/dev/accel/accel0` dla NPU. Skrypt `run-intel.sh` sam wykrywa
+urządzenia i przekazuje je do kontenera z właściwymi grupami.
+
+```bash
+./run-intel.sh diagnose filmy/KolumnaAlarmowa.mp4   # czy kontener widzi iGPU/NPU + pomiar modeli
+./run-intel.sh                                      # backend + frontend: http://127.0.0.1:8080
+./run-intel.sh dlstreamer filmy/KolumnaAlarmowa.mp4 # analiza potokiem DL Streamer -> wyniki/
+./run-intel.sh test                                 # testy w kontenerze
+./run-intel.sh down                                 # zatrzymanie
+```
+
+`diagnose` na końcu wypisuje zalecane urządzenia, np. `KAFELKI_DEVICE=GPU`.
+Zapisz je w pliku `.env` w katalogu głównym. `docker compose` wczyta je przy
+następnym uruchomieniu. Bez `.env` wszystkie modele liczą na CPU.
+
+### Test na Windowsie przez WSL
+
+Docker działa w Ubuntu w WSL, bez Docker Desktop. W WSL nie ma iGPU ani NPU
+Intela, więc wszystko liczy się na CPU. To wystarcza, żeby sprawdzić budowanie,
+stronę i potok DL Streamer.
+
+1. W Ubuntu w WSL zainstaluj Dockera, jeśli jeszcze go nie ma:
+   `sudo apt install docker.io docker-compose-v2 docker-buildx` i
+   `sudo usermod -aG docker $USER`. Potem w PowerShell wykonaj `wsl --shutdown`
+   i otwórz Ubuntu ponownie.
+2. Otwórz terminal Ubuntu (`wsl` w PowerShell) i przejdź do repozytorium:
+   `cd /mnt/c/Users/<użytkownik>/repozytoria/kafelki/Kafelki`.
+3. Uruchom te same polecenia co wyżej, np. `./run-intel.sh`, i otwórz
+   [http://127.0.0.1:8080](http://127.0.0.1:8080) w przeglądarce w Windowsie.
+
+Terminal Ubuntu musi zostać otwarty. Gdy zamkniesz ostatni terminal WSL,
+Windows wyłącza Ubuntu razem z Dockerem i kontenerami.
+
+### Potok DL Streamer
+
+`dlstreamer_pipeline.py` buduje potok GStreamera. `decodebin3` dekoduje film
+na iGPU, jeśli jest dostępne. `gvadetect` uruchamia model kogutów (YOLO26)
+na urządzeniu z `--beacon-device`, domyślnie co 12 klatek. Następnie `gvapython`
+uruchamia `kafelki_gva.py`. Ten moduł wykrywa pojazdy detektorem Mayaku
+(`--device`), liczy błyski logiką z `detect_vehicles.py`, rysuje ramki i zapisuje
+JSONL. Na końcu `gvafpscounter` mierzy FPS, a enkoder H.264 zapisuje MP4.
+Na iGPU jest to `vah264enc`, bez niego `openh264enc`.
+
+Detektor pojazdów działa w Pythonie, a nie w `gvadetect`, bo Mayaku ma własne
+dekodowanie wyników sieci. Żeby przenieść go do `gvadetect`, trzeba napisać
+konwerter albo zamienić model na YOLO wytrenowane na pojazdach.
+
 ## Uruchomienie lokalne
 
 ### Windows (PowerShell)
@@ -202,7 +258,8 @@ są w `backend/`. Plik `compose.yaml` znajduje się w katalogu głównym.
 
 ### Docker Compose
 
-Uruchom oba kontenery z głównego katalogu repozytorium.
+Uruchom oba kontenery z głównego katalogu repozytorium. Na komputerze z iGPU
+lub NPU Intela użyj `./run-intel.sh` (sekcja „Docker na Intel Core Ultra”).
 
 ```bash
 docker compose up --build -d
