@@ -1,5 +1,3 @@
-import io
-import json
 import unittest
 from threading import Event
 from unittest.mock import patch
@@ -8,49 +6,24 @@ import numpy as np
 
 from beacon_detector import BeaconDetection
 from detect_vehicles import BeaconSupport, EmergencyLightTracker, annotate, process_live, red_roof_levels
-from vehicle_reid import VehicleReID
 
 
 class EmergencyLightTrackerTest(unittest.TestCase):
-    def test_reid_recovers_identity_after_a_cut_but_resets_flashes(self):
-        class Appearance:
-            def encode(self, frame, box):
-                return np.array([1.0, 0.0])
-
-        tracker = EmergencyLightTracker(reid=VehicleReID(Appearance()))
+    def test_a_cut_between_shots_resets_the_flashes(self):
+        tracker = EmergencyLightTracker()
         dark = np.zeros((120, 200, 3), dtype=np.uint8)
         light = np.full_like(dark, 200)
         first = {"box_2d": [20, 38, 78, 91], "vehicle_class": "car"}
         tracker.update(dark, [first], 0.0)
-        tracker.tracks[first["local_track_id"]].signals[0].active_until = 5.0
+        tracker.tracks[first["track_id"]].signals[0].active_until = 5.0
         tracker.update(dark, [first], 0.1)
         self.assertTrue(first["emergency_lights_active"])
 
-        second = {"box_2d": [23, 38, 81, 91], "vehicle_class": "emergency vehicle"}
+        # The next shot shows another vehicle in almost the same place.
+        second = {"box_2d": [23, 38, 81, 91], "vehicle_class": "car"}
         tracker.update(light, [second], 0.2)
-        self.assertEqual(second["track_id"], first["track_id"])
-        self.assertNotEqual(second["local_track_id"], first["local_track_id"])
-        self.assertTrue(second["reidentified"])
+        self.assertNotEqual(second["track_id"], first["track_id"])
         self.assertFalse(second["emergency_lights_active"])
-
-    def test_reid_gives_a_new_id_for_an_ambiguous_match_in_a_new_source(self):
-        class Appearance:
-            def encode(self, frame, box):
-                return np.array([1.0, 0.0])
-
-        reid = VehicleReID(Appearance())
-        frame = np.zeros((120, 200, 3), dtype=np.uint8)
-        tracker = EmergencyLightTracker(reid=reid)
-        vehicles = [{"box_2d": [x, 38, x + 58, 91], "vehicle_class": "car"} for x in (20, 100)]
-        tracker.update(frame, vehicles, 0.0)
-        tracker.update(frame, vehicles, 0.1)
-        previous_ids = {v["track_id"] for v in vehicles}
-
-        other_camera = EmergencyLightTracker(reid=reid)
-        new = {"box_2d": [60, 38, 118, 91], "vehicle_class": "car"}
-        other_camera.update(frame, [new], 0.0)
-        self.assertNotIn(new["track_id"], previous_ids)
-        self.assertFalse(new["reidentified"])
 
     def test_pink_rectangles_mark_model_beacon_and_visible_flash(self):
         frame = np.zeros((90, 170, 3), dtype=np.uint8)
@@ -80,39 +53,8 @@ class EmergencyLightTrackerTest(unittest.TestCase):
         self.assertFalse(frame[:, :70].any())
         self.assertEqual(frame[30, 230].tolist(), [255, 130, 0])
         put_text.assert_called_once()
-        self.assertEqual(put_text.call_args.args[1], "87% AKTYWNE KOGUTY ID 2")
+        self.assertEqual(put_text.call_args.args[1], "87% AKTYWNE KOGUTY")
         self.assertLess(put_text.call_args.args[2][0], 230)
-
-    def draw_json_overlay(frame, record):
-        emergency = record["emergency_active"]
-        vehicles = record["vehicles"]
-
-        color = (0, 0, 255) if emergency else (0, 220, 100)
-
-        lines = [
-            f"Emergency active: {'YES' if emergency else 'NO'}",
-            f"Vehicles detected: {len(vehicles)}",
-        ]
-
-        for i, vehicle in enumerate(vehicles):
-            lines.append(
-                f"Vehicle {i + 1}: confidence {vehicle['confidence']:.2f}"
-            )
-
-        x, y = 20, 35
-
-        for line in lines:
-            cv2.putText(
-                frame,
-                line,
-                (x, y),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.65,
-                color,
-                2,
-                cv2.LINE_AA,
-            )
-            y += 30
 
     def test_beacon_confirmation_belongs_to_one_vehicle_and_expires(self):
         lamp = BeaconDetection((44, 35, 54, 41), 0.9, 3)
@@ -157,21 +99,21 @@ class EmergencyLightTrackerTest(unittest.TestCase):
                 if index == 4:
                     source_ended.set()
                     return False, None
-                return True, index
+                return True, np.full((8, 8, 3), index, dtype=np.uint8)
 
             def release(self):
                 pass
 
         class Detector:
             def detect(self, frame):
-                if frame == 0:
+                if frame[0, 0, 0] == 0:
                     detecting.set()
                     source_ended.wait(timeout=2)
                 return []
 
-        output = io.StringIO()
-        count = process_live(Capture(), Detector(), output, blue_contrast=True)
-        records = [json.loads(line) for line in output.getvalue().splitlines()]
+        records = []
+        count = process_live(Capture(), Detector(), blue_contrast=True,
+                             on_frame=lambda frame, record: records.append(record))
         self.assertEqual(count, 2)
         self.assertEqual([r["frame_index"] for r in records], [0, 3])
         self.assertEqual([r["skipped_frames"] for r in records], [0, 2])
@@ -400,6 +342,34 @@ class EmergencyLightTrackerTest(unittest.TestCase):
                 frame[32:36, 32:37] = (220, 40, 180)
                 frame[32:36, 122:127] = (220, 40, 180)
             vehicles = [dict(ambulance), dict(car)]
+            tracker.update(frame, vehicles, index / 20)
+        self.assertEqual([v["emergency_light_colors"] for v in vehicles], [["blue"], []])
+
+    def test_alert_latency_runs_from_the_first_flash_to_the_alert(self):
+        tracker = EmergencyLightTracker(blue_contrast=True)
+        latencies = []
+        for index in range(40):
+            frame = np.zeros((120, 120, 3), dtype=np.uint8)
+            if any(start <= index < start + 3 for start in (4, 14, 24, 34)):
+                frame[32:36, 32:37] = (255, 40, 0)
+            vehicle = {"box_2d": [20, 38, 78, 91], "vehicle_class": "car"}
+            tracker.update(frame, [vehicle], index / 20)
+            latencies.append(vehicle["alert_latency_s"])
+        # Flashes start at 0.2 s; the third one, at 1.2 s, raises the alert. It is reported once.
+        self.assertEqual([value for value in latencies if value is not None], [1.0])
+        self.assertEqual(latencies.index(1.0), 24)
+
+    def test_two_flashes_raise_the_alert_only_on_an_emergency_vehicle(self):
+        tracker = EmergencyLightTracker(blue_contrast=True)
+        for index in range(20):
+            frame = np.zeros((120, 200, 3), dtype=np.uint8)
+            if any(start <= index < start + 3 for start in (4, 14)):
+                frame[32:36, 32:37] = (255, 40, 0)
+                frame[32:36, 122:127] = (255, 40, 0)
+            vehicles = [
+                {"box_2d": [20, 38, 78, 91], "vehicle_class": "emergency vehicle", "confidence": 0.9},
+                {"box_2d": [110, 38, 168, 91], "vehicle_class": "car", "confidence": 0.9},
+            ]
             tracker.update(frame, vehicles, index / 20)
         self.assertEqual([v["emergency_light_colors"] for v in vehicles], [["blue"], []])
 

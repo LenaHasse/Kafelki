@@ -12,9 +12,8 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch torchvision \
     && pip install --no-cache-dir -r requirements.txt
 
-COPY detect_vehicles.py beacon_detector.py video_app.py vehicle_reid.py ./
+COPY detect_vehicles.py beacon_detector.py paced_video.py ./
 COPY models/weights_openvino_model/weights.xml models/weights_openvino_model/weights.bin ./models/weights_openvino_model/
-COPY models/vehicle-reid-0001/osnet_ain_x1_0_vehicle_reid.onnx ./models/vehicle-reid-0001/
 RUN python -c "from detect_vehicles import download_model; download_model('nano')"
 
 FROM runtime AS web

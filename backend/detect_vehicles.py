@@ -18,10 +18,10 @@ import cv2
 import numpy as np
 
 from beacon_detector import BeaconDetector
-from vehicle_reid import VehicleAppearanceModel, VehicleReID
 
 
 MODELS = {"nano": "mayaku-n-det-street", "medium": "mayaku-m-det-street"}
+DEVICES = ("CPU", "GPU", "NPU")
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
 VEHICLE_CLASSES = {
     "bicycle", "bus", "car", "construction vehicle", "e-scooter",
@@ -49,6 +49,9 @@ RED_FLASH_FLOOR = 55
 BLUE_FLASH_CONTRAST = 65
 BLUE_CONTRAST_MIN_PULSES = 3
 EMERGENCY_BLUE_FLASH_CONTRAST = 25
+# Two flashes are enough on a recognised emergency vehicle: it raises the alert one flash sooner
+# (~0.3 s). On every vehicle it would also fire on blue taxis, signs and jackets.
+EMERGENCY_BLUE_MIN_PULSES = 2
 # After this many frames labelled "emergency vehicle" a track gets the lower blue flash contrast.
 # A single label is not enough: the model sometimes gives it to an ordinary SUV for one frame.
 # The label alone never marks a vehicle: it is privileged only with its lights on.
@@ -56,6 +59,7 @@ EMERGENCY_TRACK_LABELS = 3
 BEACON_MAX_AGE_S = 1.0
 BEACON_HISTORY_S = FLASH_WINDOW_S + BEACON_MAX_AGE_S
 EMERGENCY_CLASS = "emergency vehicle"
+DEFAULT_BEACON_MODEL = Path(__file__).resolve().parent / "models" / "weights_openvino_model" / "weights.xml"
 
 
 def download_model(variant):
@@ -406,6 +410,7 @@ class FlashSignal:
     transition_since: float | None = None
     rises: deque[float] = field(default_factory=deque)
     active_until: float = -math.inf
+    active: bool = False
 
     def update(self, light_started, light_continues, timestamp):
         light_visible = light_continues if self.lit else light_started
@@ -422,7 +427,8 @@ class FlashSignal:
                 self.rises.append(timestamp)
                 if len(self.rises) >= FLASH_MIN_PULSES:
                     self.active_until = timestamp + FLASH_WINDOW_S
-        return timestamp < self.active_until
+        self.active = timestamp < self.active_until
+        return self.active
 
 
 @dataclass
@@ -430,6 +436,7 @@ class ContrastFlashSignal:
     high: bool = False
     extreme: float | None = 0
     rises: deque[float] = field(default_factory=deque)
+    active: bool = False
 
     def update(self, level, timestamp, contrast, floor, pulses):
         while self.rises and timestamp - self.rises[0] > FLASH_WINDOW_S:
@@ -448,7 +455,8 @@ class ContrastFlashSignal:
                 self.extreme = level
                 if not self.rises or timestamp - self.rises[-1] >= FLASH_MIN_INTERVAL_S:
                     self.rises.append(timestamp)
-        return len(self.rises) >= pulses
+        self.active = len(self.rises) >= pulses
+        return self.active
 
 
 @dataclass
@@ -464,6 +472,8 @@ class VehicleTrack:
     blue_contrast_signals: list[ContrastFlashSignal] = field(default_factory=list)
     emergency_labels: int = 0
     emergency: bool = False
+    # When the current alert started; None while the lights are off.
+    alert_since: float | None = None
 
     def add_emergency_evidence(self, confidence):
         """The class label flickers between "truck" and "emergency vehicle" from frame to frame.
@@ -473,20 +483,31 @@ class VehicleTrack:
             self.emergency = self.emergency_labels >= EMERGENCY_TRACK_LABELS
 
 
+def scene_thumbnail(frame):
+    return cv2.blur(cv2.resize(frame, (32, 18)), (3, 3))
+
+
+def is_scene_cut(previous, current):
+    """True when most of a tiny, blurred thumbnail changed at once, as at a cut between shots."""
+    difference = cv2.absdiff(previous, current).mean(axis=2)
+    return difference.mean() >= 40 and np.mean(difference >= 45) >= 0.35
+
+
 class EmergencyLightTracker:
-    def __init__(self, *, blue_contrast=False, beacons=None, reid=None, reid_background=False):
+    def __init__(self, *, blue_contrast=False, beacons=None):
         self.tracks = {}
         self.next_id = 1
         self.blue_contrast = blue_contrast
         self.beacons = beacons
-        self.reid = reid
-        if self.reid is not None:
-            self.reid.begin_source(background=reid_background)
+        self.previous_thumbnail = None
 
     def update(self, frame, vehicles, timestamp):
         remove_duplicate_vehicle_boxes(vehicles)
-        if self.reid is not None and self.reid.is_scene_cut(frame):
+        # After a cut the boxes belong to other vehicles; flashes must not carry over.
+        thumbnail = scene_thumbnail(frame)
+        if self.previous_thumbnail is not None and is_scene_cut(self.previous_thumbnail, thumbnail):
             self.tracks.clear()
+        self.previous_thumbnail = thumbnail
         self.tracks = {
             track_id: track for track_id, track in self.tracks.items()
             if timestamp - track.last_seen <= TRACK_MAX_GAP_S
@@ -526,8 +547,9 @@ class EmergencyLightTracker:
                 # Small or distant beacons in daylight flash with a low contrast. Accept that only
                 # on a vehicle the model already recognised as an emergency vehicle.
                 contrast = EMERGENCY_BLUE_FLASH_CONTRAST if track.emergency else BLUE_FLASH_CONTRAST
+                pulses = EMERGENCY_BLUE_MIN_PULSES if track.emergency else BLUE_CONTRAST_MIN_PULSES
                 active_regions = [
-                    signal.update(level, timestamp, contrast, 0, BLUE_CONTRAST_MIN_PULSES)
+                    signal.update(level, timestamp, contrast, 0, pulses)
                     for signal, level in zip(track.blue_contrast_signals, blue_roof_levels(frame, box), strict=True)
                 ]
             else:
@@ -551,8 +573,34 @@ class EmergencyLightTracker:
 
         if self.beacons is not None:
             self.beacons.update(frame, vehicles, timestamp)
-        if self.reid is not None:
-            self.reid.update(frame, vehicles, timestamp, self.tracks)
+
+        for vehicle in vehicles:
+            self.measure_alert_latency(vehicle, timestamp)
+
+    def measure_alert_latency(self, vehicle, timestamp):
+        """On the frame where an alert starts, the time since the first flash of the series that
+        triggered it: `alert_latency_s`. Otherwise None."""
+        track = self.tracks[vehicle["track_id"]]
+        vehicle["alert_latency_s"] = None
+        if not vehicle["emergency_lights_active"]:
+            track.alert_since = None
+            return
+        if track.alert_since is not None:
+            return
+        track.alert_since = timestamp
+        signals = [*track.signals, *track.blue_contrast_signals, *track.roof_signals]
+        if self.beacons is not None:
+            sighting = self.beacons.sightings.get(vehicle["track_id"])
+            if sighting is not None:
+                signals.extend(sighting[3])
+        # A signal that was not updated this frame (e.g. red when the class changed) may hold old
+        # flashes; only flashes inside the counting window belong to this alert.
+        first_flashes = [
+            signal.rises[0] for signal in signals
+            if signal.active and signal.rises and timestamp - signal.rises[0] <= FLASH_WINDOW_S
+        ]
+        if first_flashes:
+            vehicle["alert_latency_s"] = round(timestamp - min(first_flashes), 3)
 
 
 def visible_flash_box(frame, box, colors):
@@ -607,9 +655,6 @@ def annotate(frame, vehicles, *, emergency_only=False):
         label = "AKTYWNE KOGUTY" if active else f"vehicle {vehicle['confidence']:.2f}"
         if emergency_only:
             label = f"{vehicle['confidence']:.0%} {label}"
-        if "track_id" in vehicle:
-            track_id = vehicle["track_id"]
-            label = f"{label} ID {track_id if track_id is not None else '...'}"
         left, top, right, bottom = vehicle["box_2d"]
         cv2.rectangle(frame, (left, top), (right - 1, bottom - 1), color, 2)
         label_x = left
@@ -625,38 +670,6 @@ def annotate(frame, vehicles, *, emergency_only=False):
         if left < right and top < bottom:
             cv2.rectangle(frame, (left, top), (right - 1, bottom - 1), (185, 55, 255), 2)
 
-def draw_json_overlay(frame, record):
-    emergency = record.get("emergency_active", False)
-    vehicles = record.get("vehicles", [])
-
-    color = (0, 0, 255) if emergency else (0, 220, 100)
-
-    lines = [
-        f"Emergency active: {'YES' if emergency else 'NO'}",
-        f"Vehicles detected: {len(vehicles)}",
-    ]
-
-    for i, vehicle in enumerate(vehicles):
-        lights = vehicle.get("emergency_lights_active", False)
-
-        lines.append(
-            f"Vehicle {i + 1}: confidence {vehicle['confidence']:.2f}"
-        )
-
-    x, y = 20, 35
-
-    for line in lines:
-        cv2.putText(
-            frame,
-            line,
-            (x, y),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.65,
-            color,
-            2,
-            cv2.LINE_AA,
-        )
-        y += 30
 
 def process_image(source, media_path, data_path, detector):
     frame = cv2.imread(str(source))
@@ -688,7 +701,7 @@ def create_output_json(vehicles):
     }
 
 
-def process_video(source, media_path, data_path, detector, *, blue_contrast=False, beacons=None, reid=None,
+def process_video(source, media_path, data_path, detector, *, blue_contrast=False, beacons=None,
                   include_frame_details=False, emergency_only=False):
     capture = cv2.VideoCapture(str(source))
     try:
@@ -708,7 +721,7 @@ def process_video(source, media_path, data_path, detector, *, blue_contrast=Fals
             "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(media_path),
         ]
 
-        tracker = EmergencyLightTracker(blue_contrast=blue_contrast, beacons=beacons, reid=reid)
+        tracker = EmergencyLightTracker(blue_contrast=blue_contrast, beacons=beacons)
         frame_index = 0
         with (
             subprocess.Popen(command, stdin=subprocess.PIPE) as encoder,
@@ -735,17 +748,20 @@ def process_video(source, media_path, data_path, detector, *, blue_contrast=Fals
         capture.release()
 
 
-def process_live(capture, detector, output, *, blue_contrast, preview=False, beacons=None, reid=None,
-                 stop_event=None, on_frame=None, include_frame_details=False, emergency_only=False,
-                 overlay=True):
-    tracker = EmergencyLightTracker(blue_contrast=blue_contrast, beacons=beacons, reid=reid, reid_background=True)
+def process_live(capture, detector, *, blue_contrast, beacons=None, stop_event=None, on_frame=None,
+                 include_frame_details=False, emergency_only=False):
+    """Analyses a video played in real time (`paced_video.PacedVideo`) for the web page.
+
+    A reader thread keeps only the newest frame, so when the analysis falls behind it skips
+    older frames instead of lagging. Each analysed frame goes to `on_frame(frame, record)`.
+    """
+    tracker = EmergencyLightTracker(blue_contrast=blue_contrast, beacons=beacons)
     available = Condition()
     stop = stop_event if stop_event is not None else Event()
     latest = None
     finished = False
     read_error = None
     start = time.monotonic()
-    window = "Kafelki Live"
 
     def read_frames():
         nonlocal latest, finished, read_error
@@ -799,50 +815,42 @@ def process_live(capture, detector, output, *, blue_contrast, preview=False, bea
             }
             if include_frame_details:
                 record["vehicles"] = vehicles
-            if output is not None:
-                print(json.dumps(record), file=output, flush=True)
             processed += 1
             last_index = index
 
-            if preview or on_frame is not None:
-                annotate(frame, vehicles, emergency_only=emergency_only)
-                if overlay:
-                    draw_json_overlay(frame, record)
             if on_frame is not None:
+                annotate(frame, vehicles, emergency_only=emergency_only)
                 on_frame(frame, record)
-            if preview:
-                cv2.imshow(window, frame)
-                if (cv2.waitKey(1) & 0xFF) in (27, ord("q")):
-                    return processed
     finally:
         stop.set()
         reader.join(timeout=3.5)
         if beacons is not None:
             beacons.close()
-        if reid is not None:
-            reid.end_source()
-        if preview and processed:
-            cv2.destroyAllWindows()
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Wykrywanie pojazdów na zdjęciu, w MP4 lub na żywo.")
-    parser.add_argument("input", nargs="?", type=Path, help="Ścieżka do zdjęcia lub MP4")
-    parser.add_argument("--app", action="store_true", help="Otwórz okno i analizuj MP4 w trakcie odtwarzania")
-    live = parser.add_mutually_exclusive_group()
-    live.add_argument("--camera", type=int, help="Numer lokalnej kamery, np. 0")
-    live.add_argument("--stream", help="Adres strumienia, np. RTSP")
-    parser.add_argument("--preview", action="store_true", help="Pokaż okno w trybie live (wymaga OpenCV z GUI)")
-    parser.add_argument("--device", choices=("CPU", "GPU"), type=str.upper, help="Urządzenie OpenVINO")
-    parser.add_argument("--model", choices=MODELS, default="nano")
-    parser.add_argument("--conf", type=float, default=0.4, help="Próg pewności od 0 do 1")
-    parser.add_argument("--beacon-model", type=Path, help="Eksport OpenVINO (.xml) wytrenowanego detektora lamp")
-    parser.add_argument("--beacon-device", choices=("CPU", "GPU"), type=str.upper, default="CPU", help="Urządzenie OpenVINO dla detektora lamp")
-    parser.add_argument("--beacon-conf", type=float, default=0.25, help="Próg pewności detektora lamp")
-    parser.add_argument("--beacon-interval", type=float, default=0.4, help="Odstęp w sekundach między uruchomieniami detektora lamp")
-    parser.add_argument("--vehicle-reid", action=argparse.BooleanOptionalAction,
-                        help="Odzyskuj ID pojazdów po zniknięciu lub zmianie ujęcia (domyślnie w aplikacji)")
-    parser.add_argument("--reid-model", type=Path, help="Ścieżka do modelu Vehicle Re-ID (.onnx)")
+    parser = argparse.ArgumentParser(
+        description="Wykrywanie pojazdów z aktywnymi kogutami: strona www na żywo (--app) albo analiza pliku.",
+    )
+    parser.add_argument("input", nargs="?", type=Path,
+                        help="Zdjęcie lub MP4 do analizy; z --app MP4, które od razu startuje na stronie")
+    parser.add_argument("--app", action="store_true",
+                        help="Uruchom stronę www z analizą na żywo i otwórz ją w przeglądarce (domyślnie bez pliku)")
+    parser.add_argument("--port", type=int, default=8000, help="Port strony w trybie --app")
+    parser.add_argument("--no-browser", action="store_true", help="W trybie --app nie otwieraj przeglądarki")
+    parser.add_argument("--device", choices=DEVICES, type=str.upper, default=os.environ.get("KAFELKI_DEVICE", "CPU"),
+                        help="Urządzenie OpenVINO detektora pojazdów (albo zmienna KAFELKI_DEVICE)")
+    parser.add_argument("--model", choices=MODELS, default="nano", help="Wielkość detektora pojazdów")
+    parser.add_argument("--conf", type=float, default=0.4, help="Próg pewności detektora pojazdów od 0 do 1")
+    parser.add_argument("--beacon-model", type=Path, default=DEFAULT_BEACON_MODEL,
+                        help="Eksport OpenVINO (.xml) modelu kogutów")
+    parser.add_argument("--no-beacon-model", action="store_true", help="Nie używaj modelu kogutów")
+    parser.add_argument("--beacon-device", choices=DEVICES, type=str.upper,
+                        default=os.environ.get("KAFELKI_BEACON_DEVICE", "CPU"),
+                        help="Urządzenie OpenVINO modelu kogutów (albo zmienna KAFELKI_BEACON_DEVICE)")
+    parser.add_argument("--beacon-conf", type=float, default=0.25, help="Próg pewności modelu kogutów")
+    parser.add_argument("--beacon-interval", type=float, default=0.4,
+                        help="Odstęp w sekundach między uruchomieniami modelu kogutów")
     parser.add_argument("--output-dir", type=Path, default=Path("wyniki"))
     parser.add_argument(
         "--blue-contrast", action=argparse.BooleanOptionalAction, default=True,
@@ -850,112 +858,42 @@ def main():
     )
     args = parser.parse_args()
 
-    live_mode = args.camera is not None or args.stream is not None
-    app_mode = args.app or (not live_mode and args.input is None)
-    if live_mode and (args.input is not None or app_mode):
-        parser.error("Podaj plik, użyj --app albo wybierz jedno źródło live (--camera lub --stream).")
+    app_mode = args.app or args.input is None
     if app_mode and args.input is not None and args.input.suffix.lower() != ".mp4":
-        parser.error("Aplikacja odtwarza filmy MP4.")
-    reid_path = args.reid_model or (
-        Path(__file__).resolve().parent / "models" / "vehicle-reid-0001" / "osnet_ain_x1_0_vehicle_reid.onnx"
-    )
-    enable_reid = args.vehicle_reid
-    if enable_reid is None:
-        enable_reid = args.reid_model is not None or (app_mode and reid_path.is_file())
-    if enable_reid and (not reid_path.is_file() or reid_path.suffix.lower() != ".onnx"):
-        parser.error("Vehicle Re-ID wymaga pliku .onnx. Podaj jego ścieżkę w --reid-model.")
-    if enable_reid and not app_mode and not live_mode and args.input.suffix.lower() != ".mp4":
-        parser.error("Vehicle Re-ID wymaga filmu lub źródła live.")
+        parser.error("Strona analizuje filmy MP4.")
+    if app_mode and args.input is not None and not args.input.is_file():
+        parser.error(f"Brak pliku: {args.input}")
     if not 0 <= args.conf <= 1:
         parser.error("--conf musi mieścić się w zakresie od 0 do 1.")
     if not 0 <= args.beacon_conf <= 1 or not 0 < args.beacon_interval <= BEACON_MAX_AGE_S:
         parser.error("--beacon-conf musi wynosić od 0 do 1, a --beacon-interval od ponad 0 do 1 s.")
-    if args.beacon_model is not None:
-        if args.beacon_model.suffix.lower() != ".xml" or not args.beacon_model.is_file():
-            parser.error("--beacon-model wymaga pliku .xml z eksportu OpenVINO YOLO26.")
-        if not live_mode and not app_mode and args.input.suffix.lower() != ".mp4":
-            parser.error("--beacon-model wymaga filmu lub źródła live.")
-    if args.camera is not None and args.camera < 0:
-        parser.error("Numer kamery musi być nieujemny.")
-    if args.preview and not live_mode:
-        parser.error("--preview wymaga źródła live.")
-    if args.preview:
-        ui_framework = getattr(cv2, "currentUIFramework", None)
-        if ui_framework is not None and not ui_framework():
-            parser.error("Podgląd wymaga OpenCV z GUI. Tryb live bez --preview wypisuje JSONL.")
+    beacon_model = None if args.no_beacon_model else args.beacon_model
+    if beacon_model is not None and not beacon_model.is_file():
+        if beacon_model == DEFAULT_BEACON_MODEL:
+            beacon_model = None  # the default model is optional
+        else:
+            parser.error(f"Brak modelu kogutów: {beacon_model}")
+    if beacon_model is not None and beacon_model.suffix.lower() != ".xml":
+        parser.error("--beacon-model wymaga pliku .xml z eksportu OpenVINO YOLO26.")
 
-    def load_reid():
-        return VehicleReID(VehicleAppearanceModel(reid_path)) if enable_reid else None
+    def load_beacon_detector():
+        if beacon_model is None:
+            return None
+        return BeaconDetector(beacon_model, device=args.beacon_device, confidence=args.beacon_conf)
 
     if app_mode:
-        from video_app import run_video_app
+        import web_api
 
-        def make_detectors():
-            # The CPU is faster than an integrated GPU for this small model (~22 ms vs ~50 ms per frame).
-            vehicle_detector = VehicleDetector(args.model, args.conf, device=args.device or "CPU")
-            model_path = args.beacon_model
-            if model_path is None:
-                candidate = Path(__file__).resolve().parent / "models" / "weights_openvino_model" / "weights.xml"
-                if candidate.is_file():
-                    model_path = candidate
-            lamp_detector = (
-                BeaconDetector(model_path, device=args.beacon_device, confidence=args.beacon_conf)
-                if model_path is not None else None
-            )
-            return vehicle_detector, lamp_detector, load_reid()
-
-        def analyze(capture, detectors, stop, on_frame):
-            vehicle_detector, lamp_detector, reid = detectors
-            beacons = (
-                BeaconSupport(lamp_detector, args.beacon_interval, asynchronous=True)
-                if lamp_detector is not None else None
-            )
-            return process_live(
-                capture, vehicle_detector, None, blue_contrast=args.blue_contrast,
-                beacons=beacons, reid=reid, stop_event=stop, on_frame=on_frame,
-            )
-
+        web_api.configure(
+            model=args.model, confidence=args.conf, device=args.device,
+            beacon_model=beacon_model, beacon_device=args.beacon_device,
+            beacon_confidence=args.beacon_conf, beacon_interval=args.beacon_interval,
+            blue_contrast=args.blue_contrast,
+        )
         try:
-            run_video_app(args.input, make_detectors, analyze)
+            web_api.serve_app(port=args.port, video=args.input, open_browser=not args.no_browser)
             return 0
-        except Exception as error:
-            print(f"Błąd aplikacji: {error}", file=sys.stderr)
-            return 1
-
-    args.device = args.device or "CPU"
-    if live_mode:
-        try:
-            print(f"Ładowanie Mayaku Street ({args.model}, OpenVINO INT8 na {args.device})...", file=sys.stderr, flush=True)
-            detector = VehicleDetector(args.model, args.conf, device=args.device)
-            reid = load_reid()
-            beacon_detector = (
-                BeaconDetector(args.beacon_model, device=args.beacon_device, confidence=args.beacon_conf)
-                if args.beacon_model is not None else None
-            )
-            if args.camera is not None:
-                capture = cv2.VideoCapture(args.camera)
-            else:
-                capture = cv2.VideoCapture(args.stream, cv2.CAP_FFMPEG, [
-                    cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 5000,
-                    cv2.CAP_PROP_READ_TIMEOUT_MSEC, 3000,
-                ])
-            if not capture.isOpened():
-                capture.release()
-                raise OSError("Nie można otworzyć źródła live.")
-            beacons = (
-                BeaconSupport(beacon_detector, args.beacon_interval, asynchronous=True)
-                if beacon_detector is not None else None
-            )
-            count = process_live(
-                capture, detector, sys.stdout, blue_contrast=args.blue_contrast,
-                preview=args.preview, beacons=beacons, reid=reid,
-            )
-            if not count:
-                raise OSError("Źródło live nie dostarczyło żadnej klatki.")
-            return 0
-        except KeyboardInterrupt:
-            return 130
-        except Exception as error:
+        except (OSError, RuntimeError) as error:
             print(f"Błąd: {error}", file=sys.stderr)
             return 1
 
@@ -979,13 +917,11 @@ def main():
                 raise FileExistsError(f"Plik już istnieje: {path}. Użyj innego --output-dir.")
         print(f"Ładowanie Mayaku Street ({args.model}, OpenVINO INT8 na {args.device})...", flush=True)
         detector = VehicleDetector(args.model, args.conf, device=args.device)
-        reid = load_reid()
+        # A still image has no flashes to confirm, so the beacon model runs only on videos.
+        lamp_detector = load_beacon_detector() if is_video else None
         beacons = (
-            BeaconSupport(
-                BeaconDetector(args.beacon_model, device=args.beacon_device, confidence=args.beacon_conf),
-                args.beacon_interval, asynchronous=False,
-            )
-            if args.beacon_model is not None else None
+            BeaconSupport(lamp_detector, args.beacon_interval, asynchronous=False)
+            if lamp_detector is not None else None
         )
         output_dir.mkdir(parents=True, exist_ok=True)
         # Windows keeps the files' permissions when they are renamed.
@@ -997,7 +933,6 @@ def main():
             if is_video:
                 frame_count = process_video(
                     source, staged_media, staged_data, detector, blue_contrast=args.blue_contrast, beacons=beacons,
-                    reid=reid,
                 )
             else:
                 frame_count = process_image(source, staged_media, staged_data, detector)

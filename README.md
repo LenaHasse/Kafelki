@@ -1,260 +1,276 @@
-# Kafelki
+# Kafelki – wykrywanie pojazdów uprzywilejowanych
 
-Pipeline przyjmuje zdjęcie albo plik MP4. Zapisuje materiał z ramkami oraz dane
-detekcji. W filmie śledzi pojazdy i zaznacza te, na których wykrył migające
-niebieskie lub czerwone światła ostrzegawcze.
+Program analizuje film i oznacza pojazdy z **włączonymi kogutami**, czyli
+migającymi niebieskimi lub czerwonymi światłami ostrzegawczymi. Działa lokalnie,
+na CPU, z modelami uruchamianymi przez OpenVINO.
 
-## Docker
+- Pojazd z aktywnymi kogutami dostaje niebieską ramkę „AKTYWNE KOGUTY”, a lampa różową ramkę.
+- Radiowóz, karetka czy wóz strażacki **bez** włączonych sygnałów to zwykły pojazd.
+- Wyniki trafiają na stronę www (analiza na żywo) albo do plików MP4 i JSON.
 
-Zbuduj obraz i utwórz katalog na wyniki.
+| Sposób | Do czego |
+|---|---|
+| **Strona www** (`--app`) | Wgrywasz MP4, analiza leci na żywo w przeglądarce. Główny sposób użycia |
+| **Analiza pliku** | Przetwarza cały MP4 (albo zdjęcie) i zapisuje wynik do plików |
+
+---
+
+## Wymagania
+
+| Do czego | Co zainstalować |
+|---|---|
+| Wszystko lokalnie | Python 3.12 lub nowszy |
+| Analiza pliku MP4 (zapis wyniku) | FFmpeg |
+| Strona www bez Dockera | Node.js 20 lub nowszy (strona buduje się sama przy pierwszym `--app`) |
+| Wszystko w Dockerze | Docker z Docker Compose (nic poza tym) |
+
+Model detektora pojazdów (Mayaku Street) pobiera się z Hugging Face przy pierwszym
+uruchomieniu. Później program działa bez internetu.
+
+---
+
+## Uruchomienie
+
+### Docker (najprościej, Linux / Windows / macOS)
+
+W katalogu głównym repozytorium:
+
+```bash
+docker compose up --build -d      # buduje i uruchamia backend + frontend
+```
+
+Otwórz **http://127.0.0.1:8080** i wybierz **Upload MP4**.
+
+```bash
+docker compose logs -f            # logi
+docker compose down               # zatrzymanie
+```
+
+### Windows (PowerShell)
+
+Jednorazowo, w katalogu głównym repozytorium:
+
+```powershell
+winget install -e --id Gyan.FFmpeg
+winget install -e --id OpenJS.NodeJS.LTS
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
+```
+
+Po instalacji FFmpeg i Node.js otwórz nowy terminal, żeby odświeżyć `PATH`.
+
+Uruchamianie:
+
+```powershell
+.\wykryj.cmd --app                                 # strona www: http://127.0.0.1:8000, otwiera przeglądarkę
+.\wykryj.cmd --app ".\filmy\KolumnaAlarmowa.mp4"   # strona, film startuje od razu
+.\wykryj.cmd ".\filmy\KolumnaAlarmowa.mp4"         # analiza pliku do backend\wyniki\
+```
+
+Ctrl+C w terminalu zatrzymuje stronę.
+
+### Linux / macOS / WSL (bash)
+
+Jednorazowo, w katalogu głównym repozytorium:
+
+```bash
+sudo apt install ffmpeg nodejs npm python3-venv   # Ubuntu; na macOS: brew install ffmpeg node
+python3 -m venv .venv
+.venv/bin/pip install -r backend/requirements.txt
+```
+
+Uruchamianie:
+
+```bash
+./wykryj.sh --app                               # strona www: http://127.0.0.1:8000 (Ctrl+C kończy)
+./wykryj.sh --app filmy/KolumnaAlarmowa.mp4     # strona, film startuje od razu
+./wykryj.sh filmy/KolumnaAlarmowa.mp4           # analiza pliku do backend/wyniki/
+```
+
+Skrypt szuka środowiska w `backend/.venv`, potem w `.venv`. Inne miejsce wskażesz
+zmienną `VENV`, np. `VENV=~/kafelki-venv ./wykryj.sh --app`. W WSL środowisko
+z Windowsa (`.venv\Scripts`) nie zadziała, potrzebne jest osobne, linuksowe.
+
+Przy rozwijaniu frontendu użyj `uruchom.cmd` / `./uruchom.sh`: backend i Vite
+(http://localhost:5173) przeładowują stronę po każdej zmianie kodu.
+
+---
+
+## Strona www
+
+Uruchom `wykryj.cmd --app` / `./wykryj.sh --app` (albo Dockera) i:
+
+1. **Upload MP4**: backend odtwarza film w jego tempie i analizuje każdą klatkę na bieżąco.
+2. Obraz z ramkami pojawia się od razu. Ramkę mają tylko pojazdy z aktywnymi kogutami.
+3. Kafelki odświeżają się kilka razy na sekundę:
+   - **Pipeline FPS**: ile klatek na sekundę jest analizowanych,
+   - **Active vehicles**: ile pojazdów ma teraz aktywne koguty,
+   - **Flashing lights**: czy w kadrze migają koguty (pomarańczowe „Yes”),
+   - **Alert latency**: czas od pierwszego widocznego błysku do `emergency_active: true`
+     (mignięcia potrzebne do alarmu plus przetwarzanie klatki); przy kilku alarmach także średnia.
+4. **Pause / Resume / Stop** sterują analizą, a **Export JSON** pobiera dane wszystkich klatek.
+
+Gdy analiza nie nadąża za filmem, pomija starsze klatki zamiast się opóźniać.
+Naraz działa jedna analiza: nowy film zastępuje poprzedni. Zamknięcie karty
+zatrzymuje analizę. Stopka pokazuje, na jakim urządzeniu liczą modele.
+
+### CPU, GPU, NPU
+
+Sieci neuronowe (detektor pojazdów i model kogutów) liczą się przez OpenVINO na
+urządzeniu wybranym opcją `--device` / `--beacon-device` albo zmiennymi
+`KAFELKI_DEVICE` / `KAFELKI_BEACON_DEVICE`: `CPU` (domyślnie), `GPU` albo `NPU`.
+Na komputerze z Intel Core Ultra warto sprawdzić `GPU` (zintegrowana karta Intela)
+i `NPU`, np. `./wykryj.sh --app --device GPU --beacon-device NPU`. Reszta pracy
+(dekodowanie filmu, analiza kolorów, rysowanie ramek) zawsze idzie na CPU.
+Obraz Dockera nie ma sterowników GPU Intela, więc w Dockerze wszystko liczy na CPU.
+
+## Analiza pliku
+
+```bash
+./wykryj.sh filmy/film.mp4                         # Windows: .\wykryj.cmd ".\filmy\film.mp4"
+./wykryj.sh filmy/film.mp4 --model medium --conf 0.5
+./wykryj.sh zdjecie.jpg
+```
+
+Film jest analizowany klatka po klatce, tak szybko, jak pozwala komputer.
+Wyniki trafiają do `backend/wyniki/`:
+
+| Wejście | Wynik |
+|---|---|
+| MP4 | `<nazwa>_vehicles.mp4` (film z ramkami, H.264, bez dźwięku) i `<nazwa>_vehicles.jsonl` |
+| Zdjęcie (JPG, PNG, WebP, BMP, TIFF) | `<nazwa>_vehicles.png` i `<nazwa>_vehicles.json` |
+
+Na zdjęciu program zaznacza tylko pojazdy. Z jednej klatki nie da się stwierdzić,
+czy światło miga. Jeśli plik wynikowy już istnieje, program go nie nadpisze.
+Wtedy podaj inny folder przez `--output-dir`.
+
+### Opcje
+
+| Opcja | Znaczenie | Domyślnie |
+|---|---|---|
+| `--app` | Strona www z analizą na żywo (też bez podania pliku) | – |
+| `--port` / `--no-browser` | Port strony / nie otwieraj przeglądarki | `8000` / – |
+| `--model nano\|medium` | Wielkość detektora pojazdów: szybszy albo dokładniejszy | `nano` |
+| `--conf 0..1` | Próg pewności detektora pojazdów | `0.4` |
+| `--device CPU\|GPU\|NPU` | Urządzenie detektora pojazdów | `CPU` |
+| `--beacon-model plik.xml` | Inny model kogutów | `backend/models/weights_openvino_model/weights.xml` |
+| `--no-beacon-model` | Bez modelu kogutów (tylko analiza kolorów) | – |
+| `--beacon-device CPU\|GPU\|NPU` | Urządzenie modelu kogutów | `CPU` |
+| `--beacon-conf 0..1` | Próg pewności modelu kogutów | `0.25` |
+| `--beacon-interval s` | Co ile sekund uruchamiać model kogutów (do 1 s) | `0.4` |
+| `--no-blue-contrast` | Starsza metoda wykrywania niebieskiego (do porównań) | – |
+| `--output-dir folder` | Folder wyników | `backend/wyniki` |
+
+CPU jest domyślne, bo na zintegrowanej karcie graficznej detektor działał wolniej
+(ok. 50 ms zamiast ok. 22 ms na klatkę).
+
+### Docker bez strony
+
+Obraz narzędzia wiersza poleceń zawiera modele Nano i Medium:
 
 ```bash
 docker build -t kafelki ./backend
 mkdir -p wyniki
-```
-
-Wskaż plik wejściowy z bieżącego katalogu. Kontener zapisze wyniki w lokalnym
-katalogu `wyniki/`. Obraz zawiera modele Nano i Medium, więc detekcja może
-działać bez dostępu do sieci.
-
-```bash
 docker run --rm --network none \
-  -v "$PWD/zdjecie.jpg:/input/zdjecie.jpg:ro" \
+  -v "$PWD/filmy/film.mp4:/input/film.mp4:ro" \
   -v "$PWD/wyniki:/data/wyniki" \
-  kafelki /input/zdjecie.jpg
-
-docker run --rm --network none \
-  -v "$PWD/nagranie.mp4:/input/nagranie.mp4:ro" \
-  -v "$PWD/wyniki:/data/wyniki" \
-  kafelki /input/nagranie.mp4 --model medium --conf 0.5
+  kafelki /input/film.mp4
 ```
 
-## Uruchomienie lokalne
+---
 
-### Windows (PowerShell)
+## Format wyników
 
-Otwórz terminal w katalogu `backend/`. Do przetwarzania
-MP4 potrzebny jest FFmpeg. Jeśli masz go już w `.venv\Scripts`, skrypt znajdzie
-go automatycznie. W przeciwnym razie zainstaluj FFmpeg i otwórz nowy terminal,
-żeby odświeżyć `PATH`.
-
-```powershell
-winget install -e --id Gyan.FFmpeg
-```
-
-Jeśli nie masz jeszcze `.venv`, utwórz je i zainstaluj zależności.
-
-```powershell
-py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-```
-
-Film uruchomisz jedną komendą. Wyniki trafią do katalogu `backend/wyniki/`.
-
-```powershell
-.\wykryj.cmd "C:\Filmy\moje nagranie.mp4"
-```
-
-Domyślnie program wykrywa niebieskie błyski na podstawie zmian kontrastu nad
-dachem pojazdu. Do porównań z wcześniejszym trybem użyj `--no-blue-contrast`.
-
-#### Okno z analizą podczas odtwarzania
-
-Uruchom aplikację bez argumentów i wybierz film albo podaj MP4 od razu.
-`wykryj.cmd` działa z katalogu `backend/` i z katalogu głównego repozytorium.
-Skrypt używa `.venv` z `backend/`, a jeśli go tam nie ma, z katalogu głównego.
-
-```powershell
-.\wykryj.cmd
-.\wykryj.cmd --app ".\filmy\KolumnaAlarmowa.mp4"
-```
-
-Okno odtwarza film z jego nominalną liczbą klatek na sekundę i nanosi wyniki
-analizy na bieżąco. Różowa ramka obrysowuje lampę znalezioną przez model albo
-widoczny błysk przypisany do aktywnych kogutów. Okno domyślnie ładuje
-`models/weights_openvino_model/weights.xml`, jeśli ten eksport jest dostępny.
-Podgląd używa Tkintera i działa z `opencv-python-headless`. Odtwarzanie jest
-bez dźwięku. Gdy przetwarzanie nie nadąża, podgląd pokazuje najnowszy wynik.
-
-#### Odzyskiwanie ID po zmianie kamery
-
-Jeśli lokalnie jest model `models/vehicle-reid-0001/osnet_ain_x1_0_vehicle_reid.onnx`,
-aplikacja używa go domyślnie. W zapisie MP4 i w trybie kamery można go włączyć
-przełącznikiem `--vehicle-reid`. W aplikacji `--no-vehicle-reid` go wyłącza.
-
-Program porównuje wygląd auta z próbkami z ostatnich 15 sekund. Przy wyraźnym
-dopasowaniu przywraca ID. Po wykrytym cięciu obrazowym albo otwarciu drugiego
-filmu w tym samym oknie liczenie kogutów zaczyna się od nowa. Zamknięcie okna
-kończy wspólną sesję. Opcja działa także po krótkim zniknięciu auta z kadru.
-W JSONL `local_track_id` identyfikuje ślad w aktualnym ujęciu, a `reidentified`
-oznacza klatkę, w której przywrócono wcześniejsze `track_id`.
-
-#### Praca na żywo
-
-Podaj numer kamery lokalnej albo adres strumienia RTSP. Program domyślnie używa
-CPU, także w aplikacji. Na zintegrowanym GPU model Nano działał wolniej: około
-50 ms na klatkę zamiast około 22 ms na CPU. Opcja `--device GPU` nadal wymusza GPU.
-
-```powershell
-.\wykryj.cmd --camera 0
-.\wykryj.cmd --stream "rtsp://adres-kamery/sciezka"
-```
-
-Tryb live wypisuje jeden rekord JSONL na przetworzoną klatkę i nie zapisuje MP4.
-Jeśli przetwarzanie nie nadąża, wybiera najnowszą odczytaną klatkę. Pole
-`skipped_frames` pokazuje liczbę pominiętych klatek od poprzedniego rekordu,
-a `processing_latency_ms` czas od odczytu klatki przez OpenCV do gotowej detekcji.
-Ten pomiar nie obejmuje opóźnienia kamery ani sieci. `Ctrl+C` kończy przetwarzanie.
-Opcja `--preview` dodaje okno z oznaczeniami w środowisku z OpenCV obsługującym GUI.
-Pakiet `opencv-python-headless` z `requirements.txt` działa w trybie JSONL.
-
-#### Opcjonalny model lamp ostrzegawczych
-
-Jeśli masz `models/weights_openvino_model/weights.xml` i odpowiadający mu plik
-`weights.bin`, uruchom analizę z dodatkowym detektorem lamp.
-
-```powershell
-.\wykryj.cmd ".\filmy\KolumnaAlarmowa.mp4" --beacon-model ".\models\weights_openvino_model\weights.xml" --output-dir ".\wyniki\model-kogutow"
-```
-
-Tej samej opcji `--beacon-model` można użyć z `--camera` i `--stream`. Domyślnie
-detektor lamp działa na CPU co około `0.4` s, w tle w trybie live. Po dopasowaniu
-lampy do dachu pojazdu kod mierzy niebieskie i czerwone błyski również w miejscu
-lampy. Dotychczasowe reguły kontrastu działają także dla pojazdów bez dopasowania.
-Pole `beacon` w JSONL zawiera klasę lampy, pewność, wiek detekcji oraz pola
-`blue_flashing` i `red_flashing` o potwierdzeniu błysków w obszarze lampy.
-
-Pojazd jest oznaczany tylko wtedy, gdy ma włączone sygnały. Radiowóz, karetka
-lub wóz strażacki bez kogutów pozostaje zwykłym pojazdem, nawet jeśli model
-rozpoznał klasę `emergency vehicle`. Ta klasa jedynie zwiększa czułość. Model
-często zmienia etykietę wozu strażackiego lub karetki między `truck`, `car`
-i `emergency vehicle`. Po 3 klatkach z etykietą `emergency vehicle` kod przyjmuje
-dla tego śladu słabsze niebieskie błyski (kontrast 25 zamiast 65), np. małe
-lampy karetki w dzień.
-
-Wagi YOLO26 `.pt` wyeksportuj do statycznego OpenVINO z pakietem Ultralytics.
-Pakiet jest potrzebny do eksportu. Skrypt do analizy ładuje już gotowe pliki IR.
-
-```powershell
-yolo export model=models/weights.pt format=openvino imgsz=640 half=True
-```
-
-Jeśli masz Pythona 3.14, możesz użyć `py -3.14` w poleceniu tworzącym środowisko.
-Jeśli `python` otwiera Microsoft Store, użyj launchera `py` albo podaj pełną
-ścieżkę do zainstalowanego `python.exe`.
-
-### Linux i macOS
-
-Otwórz terminal w katalogu `backend/`.
-
-Do zapisu MP4 potrzebny jest FFmpeg z enkoderem `libx264`, dostępny w `PATH`
-(na macOS można go zainstalować przez `brew install ffmpeg`).
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements.txt
-
-python detect_vehicles.py zdjecie.jpg
-python detect_vehicles.py nagranie.mp4
-python detect_vehicles.py nagranie.mp4 --model medium --conf 0.5 --output-dir wyniki-medium
-```
-
-Domyślnie działa Mayaku Street Nano INT8 w OpenVINO na CPU z progiem pewności
-`0.4`. Przy pierwszym uruchomieniu wybrany model zostanie pobrany z Hugging Face.
-Można użyć większego wariantu przez `--model medium`. [Mayaku Street Nano](https://huggingface.co/enazif/mayaku-n-det-street) · [Mayaku Street Medium](https://huggingface.co/enazif/mayaku-m-det-street)
-
-## Wyniki
-
-- Zdjęcie daje pliki `*_vehicles.png` oraz `*_vehicles.json`.
-- Film daje pliki `*_vehicles.mp4` oraz `*_vehicles.jsonl`. JSONL zawiera jeden
-  rekord na klatkę, z indeksem od zera i czasem obliczonym z nominalnego FPS.
-  Wynikowy MP4 jest zapisany w H.264, ma stałą liczbę klatek na sekundę i jest bez dźwięku.
-
-W obu formatach pole `vehicles` zawiera listę detekcji. Każda ma etykietę
-`vehicle` i oryginalną klasę Mayaku w polu `vehicle_class`. Pusta lista oznacza
-brak pojazdów wykrytych przy wybranym progu. Współrzędne `box_2d` mają kolejność
-`[x_min, y_min, x_max, y_max]` i są podane w pikselach wejścia. Prawa i dolna
-krawędź są wyłączne. Przykładowy wynik dla zdjęcia:
+Plik `*_vehicles.jsonl` ma jeden rekord JSON na klatkę. Zdjęcie daje jeden
+taki rekord w `*_vehicles.json`:
 
 ```json
-{"vehicles": [{"label": "vehicle", "vehicle_class": "car", "confidence": 0.87, "box_2d": [112, 80, 359, 241]}]}
+{"emergency_active": true, "vehicles": [{"confidence": 0.91, "box_2d": [412, 242, 651, 440]}]}
 ```
 
-W MP4 każda detekcja dostaje `track_id`, `emergency_lights_active`
-oraz listę potwierdzonych kolorów `emergency_light_colors`.
-Skrypt szuka co najmniej trzech niebieskich błysków w tym samym obszarze
-pojazdu w dwusekundowym oknie. Dla czerwieni wymaga co najmniej trzech
-błysków w tym oknie po każdej stronie strefy dachu auta lub ciężarówki.
-Pomija fragmenty nakładające się na ramkę sąsiedniego pojazdu podczas
-analizy czerwieni. Potwierdzone miganie ustawia `emergency_lights_active`
-na `true` i daje niebieską ramkę z etykietą „AKTYWNE KOGUTY”.
-`false` oznacza brak potwierdzonego migania.
+- `emergency_active`: czy w klatce jest choć jeden pojazd z aktywnymi kogutami,
+- `box_2d`: ramka `[x_min, y_min, x_max, y_max]` w pikselach,
+- `confidence`: pewność wykrycia pojazdu (0–1).
 
-Analiza działa lokalnie i opiera się na kolorze oraz rytmie błysków.
-Dalekie lub zasłonięte światła, pojedynczy czerwony kogut i pojazdy pominięte
-przez model mogą zostać pominięte. Migające odbicia mogą dać fałszywy wynik.
+**Export JSON** ze strony zawiera więcej danych o każdej klatce:
 
-## Frontend (React + Vite)
+```json
+{
+  "pipeline_fps": 29.8, "video_fps": 29.97,
+  "frames": [{
+    "frame_index": 120, "timestamp_s": 4.0, "skipped_frames": 0,
+    "processing_latency_ms": 24.7, "emergency_active": true,
+    "vehicles": [{"vehicle_class": "car", "confidence": 0.9, "box_2d": [412, 242, 651, 440],
+                  "emergency_lights_active": true, "emergency_light_colors": ["blue"]}]
+  }]
+}
+```
 
-Kod Reacta i konfiguracja Nginx są w `frontend/`. Kod Pythona, testy i modele
-są w `backend/`. Plik `compose.yaml` znajduje się w katalogu głównym.
+`skipped_frames` to liczba klatek pominiętych, bo analiza nie nadążała.
+`processing_latency_ms` to czas od odczytu klatki do wyniku.
 
-### Docker Compose
+---
 
-Uruchom oba kontenery z głównego katalogu repozytorium.
+## Jak działa wykrywanie kogutów
+
+1. **Detektor pojazdów** (Mayaku Street) znajduje pojazdy w każdej klatce.
+2. **Śledzenie** łączy ramki tego samego pojazdu między klatkami. Przy cięciu
+   montażowym zaczyna od nowa, żeby błyski z jednego ujęcia nie przeszły na inne auto.
+3. Program patrzy na **pas dachu** każdego pojazdu i mierzy w nim jasność
+   niebieskiego i czerwonego.
+4. Kogut musi **migać**. Liczą się powtarzające się skoki jasności:
+   - niebieski: 3 mignięcia w 2 s,
+   - czerwony: 2 mignięcia w 2 s po obu stronach dachu.
+
+   Stałe niebieskie niebo, znak czy niebieskie auto nie migają, więc nie dają alarmu.
+5. **Model kogutów** (YOLO26) co 0,4 s szuka lamp na dachach. W miejscu znalezionej
+   lampy program także sprawdza, czy miga.
+6. Gdy detektor co najmniej 3 razy nazwie pojazd `emergency vehicle`, program przyjmuje
+   u niego słabsze błyski (np. małe lampy karetki w dzień) i alarmuje już po 2 niebieskich
+   mignięciach, czyli o jedno mignięcie szybciej. Sama klasa nie oznacza pojazdu jako
+   uprzywilejowanego.
+
+**Ograniczenia:** dalekie, małe lub zasłonięte koguty w dzień mogą zostać pominięte.
+Migające odbicia mogą czasem dać fałszywy alarm. Wynik zależy też od tego, czy
+detektor w ogóle znajdzie pojazd.
+
+## Modele
+
+| Model | Rola | Plik |
+|---|---|---|
+| [Mayaku Street Nano](https://huggingface.co/enazif/mayaku-n-det-street) / [Medium](https://huggingface.co/enazif/mayaku-m-det-street), INT8 | Detektor pojazdów | pobierany z Hugging Face |
+| YOLO26s (nasz), 5 klas lamp | Model kogutów | `backend/models/weights_openvino_model/weights.xml` + `.bin` |
+
+Wagi modelu kogutów są w `backend/models/weights.pt`. Eksport do OpenVINO
+(wymaga pakietu `ultralytics`):
 
 ```bash
-docker compose up --build -d
+yolo export model=backend/models/weights.pt format=openvino imgsz=640 half=True
 ```
 
-Otwórz [http://127.0.0.1:8080](http://127.0.0.1:8080). Frontend udostępnia
-stronę i przekazuje żądania `/api/` do kontenera z detektorem. Pierwsze
-budowanie pobiera zależności i model Nano. Przetworzone filmy są dostępne
-do czasu zatrzymania backendu. Oba kontenery zatrzymasz przez `docker compose down`.
+---
 
-### Bez Dockera (Windows, jedną komendą)
+## Testy
 
-Potrzebne są `.venv` (w `backend/` albo w katalogu głównym) i Node.js
-(`winget install -e --id OpenJS.NodeJS.LTS`). W katalogu głównym uruchom:
-
-```powershell
-.\uruchom.cmd
+```bash
+cd backend
+../.venv/bin/python -m unittest test_emergency_lights          # Windows: ..\.venv\Scripts\python.exe -m unittest test_emergency_lights
 ```
 
-Skrypt przy pierwszym uruchomieniu doinstaluje brakujące zależności. Potem
-otworzy dwa okna, z backendem (port 8000) i z frontendem, i otworzy przeglądarkę.
-Zamknięcie tych okien zatrzymuje oba serwery.
+## Struktura repozytorium
 
-Ręcznie: w katalogu `backend/` uruchom `python web_api.py`, a w drugim terminalu
-w katalogu `frontend/` polecenia `npm ci` i `npm run dev`.
-
-### Analiza na żywo
-
-Wybierz **Upload MP4**. Backend odtwarza film w jego tempie i analizuje go tak
-samo jak `wykryj.cmd --app`, z modelem lamp i Re-ID, jeśli ich pliki są
-w `backend/models/`. Strona pokazuje bieżące klatki z ramkami przy pojazdach
-z aktywnymi sygnałami. Gdy analiza nie nadąża, pomija starsze klatki.
-**Pipeline FPS** to liczba przeanalizowanych klatek na sekundę. **Active
-vehicles** liczy pojazdy z aktywnymi sygnałami w bieżącej klatce. **Pause**,
-**Resume** i **Stop** sterują analizą. **Export JSON** zapisuje dane wszystkich
-przeanalizowanych klatek. Naraz działa jedna analiza: nowy film zastępuje
-poprzedni.
-
-Endpoint `POST /api/analyses` nadal przetwarza cały film naraz i zwraca gotowe
-MP4, ale frontend już z niego nie korzysta.
-
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
-
-Currently, two official plugins are available:
-
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
-
-### React Compiler
-
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
-
-### Expanding the ESLint configuration
-
-If you are developing a production application, we recommend using TypeScript with type-aware lint rules enabled. Check out the [TS template](https://github.com/vitejs/vite/tree/main/packages/create-vite/template-react-ts) for information on how to integrate TypeScript and [`typescript-eslint`](https://typescript-eslint.io) in your project.
+```
+backend/
+  detect_vehicles.py       detekcja, śledzenie, wykrywanie kogutów, tryby i opcje
+  beacon_detector.py       model kogutów (YOLO26) przez OpenVINO
+  paced_video.py           odtwarzanie filmu w jego tempie (analiza na żywo)
+  web_api.py               serwer dla strony www (Flask)
+  test_emergency_lights.py testy
+  models/                  model kogutów
+  Dockerfile, requirements.txt, wykryj.cmd
+frontend/                  strona www (React + Vite, w Dockerze Nginx)
+compose.yaml               Docker: backend + frontend
+wykryj.cmd / wykryj.sh     strona www (--app) i analiza plików (Windows / bash)
+uruchom.cmd / uruchom.sh   rozwijanie frontendu: backend + Vite z przeładowaniem
+filmy/, wyniki/            filmy testowe i wyniki (poza Git)
+```

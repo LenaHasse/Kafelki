@@ -1,11 +1,22 @@
+"""Serwer strony www: analiza MP4 na żywo w przeglądarce.
+
+Uruchamianie: `wykryj.cmd --app` / `./wykryj.sh --app` (ten serwer + gotowa strona
+na http://127.0.0.1:8000) albo `python web_api.py` (samo API, np. dla `npm run dev`).
+W Dockerze serwer działa przez Gunicorn, a stronę podaje Nginx.
+"""
 import json
+import os
 import shutil
+import subprocess
+import sys
+import webbrowser
 from collections import deque
 from functools import cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Condition, Event, Lock, Thread
+from threading import Condition, Event, Lock, Thread, Timer
 from time import monotonic, perf_counter
+from urllib.parse import unquote
 from uuid import uuid4
 
 import cv2
@@ -13,56 +24,77 @@ from flask import Flask, Response, request, send_from_directory, url_for
 from werkzeug.exceptions import HTTPException
 
 from beacon_detector import BeaconDetector
-from detect_vehicles import BeaconSupport, VehicleDetector, process_live, process_video
-from vehicle_reid import VehicleAppearanceModel, VehicleReID
-from video_app import PacedVideo
+from detect_vehicles import DEFAULT_BEACON_MODEL, BeaconSupport, VehicleDetector, process_live, process_video
+from paced_video import PacedVideo
 
 
-app = Flask(__name__)
+app = Flask(__name__, static_folder=None)
 app.config["MAX_CONTENT_LENGTH"] = 512 * 1024 * 1024
 results = TemporaryDirectory(prefix="kafelki-web-")
 # The detectors run one video at a time: OpenVINO models are not shared between threads.
 analysis_lock = Lock()
-MODELS = Path(__file__).resolve().parent / "models"
-BEACON_MODEL = MODELS / "weights_openvino_model" / "weights.xml"
-REID_MODEL = MODELS / "vehicle-reid-0001" / "osnet_ain_x1_0_vehicle_reid.onnx"
-BEACON_INTERVAL_S = 0.4
 JPEG_QUALITY = 80
+FRONTEND = Path(__file__).resolve().parent.parent / "frontend"
+FRONTEND_DIST = FRONTEND / "dist"
+
+# Defaults come from environment variables (Docker, .env); `--app` overrides them through configure().
+SETTINGS = {
+    "model": os.environ.get("KAFELKI_MODEL", "nano"),
+    "confidence": float(os.environ.get("KAFELKI_CONF", "0.4")),
+    "device": os.environ.get("KAFELKI_DEVICE", "CPU").upper(),
+    "beacon_model": DEFAULT_BEACON_MODEL if DEFAULT_BEACON_MODEL.is_file() else None,
+    "beacon_device": os.environ.get("KAFELKI_BEACON_DEVICE", "CPU").upper(),
+    "beacon_confidence": 0.25,
+    "beacon_interval": 0.4,
+    "blue_contrast": True,
+}
+
+
+def configure(**changes):
+    unknown = set(changes) - set(SETTINGS)
+    if unknown:
+        raise TypeError(f"Unknown settings: {', '.join(sorted(unknown))}")
+    SETTINGS.update(changes)
+    vehicle_detector.cache_clear()
+    live_detectors.cache_clear()
 
 
 @cache
 def vehicle_detector():
-    return VehicleDetector("nano", 0.4, device="CPU")
+    return VehicleDetector(SETTINGS["model"], SETTINGS["confidence"], device=SETTINGS["device"])
 
 
 @cache
 def live_detectors():
-    """The same models as `detect_vehicles.py --app`; the optional ones load when their files exist."""
-    lamps = BeaconDetector(BEACON_MODEL, device="CPU", confidence=0.25) if BEACON_MODEL.is_file() else None
-    reid = VehicleReID(VehicleAppearanceModel(REID_MODEL)) if REID_MODEL.is_file() else None
-    return vehicle_detector(), lamps, reid
+    """The vehicle detector and, when its file exists, the beacon model."""
+    lamps = None
+    if SETTINGS["beacon_model"] is not None:
+        lamps = BeaconDetector(SETTINGS["beacon_model"], device=SETTINGS["beacon_device"],
+                               confidence=SETTINGS["beacon_confidence"])
+    return vehicle_detector(), lamps
 
 
 def vehicle_summary(vehicle):
     return {
-        "track_id": vehicle.get("track_id"),
         "vehicle_class": vehicle.get("vehicle_class"),
         "confidence": vehicle["confidence"],
         "box_2d": vehicle["box_2d"],
         "emergency_lights_active": vehicle.get("emergency_lights_active", False),
         "emergency_light_colors": vehicle.get("emergency_light_colors", []),
+        "alert_latency_s": vehicle.get("alert_latency_s"),
     }
 
 
 class LiveSession:
-    """Plays an uploaded MP4 at its own frame rate and analyses it like the desktop app.
+    """Plays an MP4 at its own frame rate and analyses it as it goes.
 
     The newest annotated frame goes to `/stream` as MJPEG; `/state` reports the
     statistics of that frame. When analysis falls behind, older frames are skipped.
     """
 
-    def __init__(self, directory):
+    def __init__(self, directory, name):
         self.id = directory.name
+        self.name = name
         self.directory = directory
         self.source = directory / "source.mp4"
         self.stop = Event()
@@ -76,6 +108,7 @@ class LiveSession:
         self.shown_at = deque()
         self.pipeline_fps = 0.0
         self.video_fps = None
+        self.alert_latencies = []
         self.status = "loading"
         self.error = None
         self.done = False
@@ -88,18 +121,20 @@ class LiveSession:
             with analysis_lock:
                 if self.stop.is_set():
                     return
-                detector, lamps, reid = live_detectors()
+                detector, lamps = live_detectors()
                 try:
                     capture = PacedVideo(self.source, self.stop, self.paused)
                 except OSError:
                     raise ValueError("The detector could not read this MP4.") from None
                 self.video_fps = capture.fps
-                beacons = BeaconSupport(lamps, BEACON_INTERVAL_S, asynchronous=True) if lamps else None
+                beacons = (
+                    BeaconSupport(lamps, SETTINGS["beacon_interval"], asynchronous=True) if lamps else None
+                )
                 self.set_status("paused" if self.paused.is_set() else "running")
                 processed = process_live(
-                    capture, detector, None, blue_contrast=True, beacons=beacons, reid=reid,
+                    capture, detector, blue_contrast=SETTINGS["blue_contrast"], beacons=beacons,
                     stop_event=self.stop, on_frame=self.on_frame,
-                    include_frame_details=True, emergency_only=True, overlay=False,
+                    include_frame_details=True, emergency_only=True,
                 )
             if not processed and not self.cancelled:
                 raise ValueError("The detector could not read this MP4.")
@@ -110,7 +145,7 @@ class LiveSession:
             app.logger.exception("Live analysis failed")
             self.set_status("error", "The backend could not analyze the video. Check the backend logs.")
         finally:
-            # The directory holds only the uploaded MP4; the capture has released it by now.
+            # The directory holds only the MP4; the capture has released it by now.
             shutil.rmtree(self.directory, ignore_errors=True)
             with self.changed:
                 self.done = True
@@ -135,6 +170,12 @@ class LiveSession:
             "emergency_active": record["emergency_active"],
             "vehicles": [vehicle_summary(vehicle) for vehicle in record["vehicles"]],
         }
+        # From the first flash on screen to this result: the flashes needed for the alert
+        # plus the time this frame took to process.
+        for vehicle in summary["vehicles"]:
+            if vehicle["alert_latency_s"] is not None:
+                total = vehicle["alert_latency_s"] + record["processing_latency_ms"] / 1000
+                self.alert_latencies.append(round(total, 3))
         self.records.append(summary)
         with self.changed:
             # `frame` is a fresh array for every capture, so keeping a reference is safe.
@@ -153,8 +194,10 @@ class LiveSession:
         with self.changed:
             record = self.record
             vehicles = record["vehicles"] if record else []
+            latencies = list(self.alert_latencies)
             return {
                 "id": self.id,
+                "name": self.name,
                 "status": "paused" if self.status == "running" and self.paused.is_set() else self.status,
                 "error": self.error,
                 "pipeline_fps": round(self.pipeline_fps, 1),
@@ -166,6 +209,9 @@ class LiveSession:
                 "vehicles": len(vehicles),
                 "active_vehicles": sum(vehicle["emergency_lights_active"] for vehicle in vehicles),
                 "emergency_active": bool(record and record["emergency_active"]),
+                "alerts": len(latencies),
+                "alert_latency_s": latencies[-1] if latencies else None,
+                "alert_latency_avg_s": round(sum(latencies) / len(latencies), 3) if latencies else None,
             }
 
     def mjpeg(self):
@@ -197,6 +243,28 @@ def live_session(session_id):
     return session, None
 
 
+def new_session(name):
+    directory = Path(results.name) / f"live-{uuid4().hex}"
+    directory.mkdir()
+    return LiveSession(directory, name)
+
+
+def begin_session(session):
+    """One video plays at a time: a new one replaces the previous one."""
+    with live_sessions_lock:
+        previous = list(live_sessions.values())
+        live_sessions.clear()
+        live_sessions[session.id] = session
+    for old in previous:
+        old.cancel()
+    session.start()
+
+
+def session_info(session):
+    return {"id": session.id, "name": session.name,
+            "stream_url": url_for("live_stream", session_id=session.id)}
+
+
 @app.errorhandler(413)
 def upload_too_large(_error):
     return {"error": "The MP4 exceeds the 512 MiB upload limit."}, 413
@@ -204,7 +272,12 @@ def upload_too_large(_error):
 
 @app.get("/api/health")
 def health():
-    return {"status": "ok"}
+    return {
+        "status": "ok",
+        "model": SETTINGS["model"],
+        "devices": {"vehicles": SETTINGS["device"],
+                    "beacons": SETTINGS["beacon_device"] if SETTINGS["beacon_model"] else None},
+    }
 
 
 @app.post("/api/analyses")
@@ -230,7 +303,7 @@ def analyze_video():
             try:
                 frame_count = process_video(
                     source, directory / "annotated.mp4", data_path, detector,
-                    blue_contrast=True, include_frame_details=True, emergency_only=True,
+                    blue_contrast=SETTINGS["blue_contrast"], include_frame_details=True, emergency_only=True,
                 )
             except ValueError:
                 return {"error": "The detector could not read this MP4."}, 422
@@ -267,24 +340,22 @@ def start_live():
     if request.mimetype != "video/mp4":
         return {"error": "Upload an MP4 video."}, 415
 
-    directory = Path(results.name) / f"live-{uuid4().hex}"
-    directory.mkdir()
-    session = LiveSession(directory)
+    session = new_session(unquote(request.headers.get("X-Filename", "")) or "video.mp4")
     with session.source.open("wb") as upload:
         shutil.copyfileobj(request.stream, upload)
     if session.source.stat().st_size == 0:
-        shutil.rmtree(directory)
+        shutil.rmtree(session.directory)
         return {"error": "The uploaded MP4 is empty."}, 400
+    begin_session(session)
+    return session_info(session), 201
 
-    # One video plays at a time, as in the desktop app: a new upload replaces the previous one.
+
+@app.get("/api/live/current")
+def current_live():
+    """The analysis already running, e.g. one started with `--app film.mp4`, so the page can show it."""
     with live_sessions_lock:
-        previous = list(live_sessions.values())
-        live_sessions.clear()
-        live_sessions[session.id] = session
-    for old in previous:
-        old.cancel()
-    session.start()
-    return {"id": session.id, "stream_url": url_for("live_stream", session_id=session.id)}, 201
+        session = next(iter(live_sessions.values()), None)
+    return {"session": session_info(session) if session else None}
 
 
 @app.get("/api/live/<session_id>/stream")
@@ -326,7 +397,70 @@ def live_records(session_id):
     if error:
         return error
     state = session.state()
-    return {"pipeline_fps": state["pipeline_fps"], "video_fps": state["video_fps"], "frames": session.records}
+    return {
+        "pipeline_fps": state["pipeline_fps"],
+        "video_fps": state["video_fps"],
+        "alert_latency_avg_s": state["alert_latency_avg_s"],
+        "frames": session.records,
+    }
+
+
+@app.get("/")
+@app.get("/<path:path>")
+def frontend(path="index.html"):
+    """The built page (frontend/dist), so `--app` needs no separate web server."""
+    if path.startswith("api/"):
+        return {"error": "Not found."}, 404
+    if not (FRONTEND_DIST / "index.html").is_file():
+        return {"error": "The page is not built. Run `npm run build` in frontend/ or start with --app."}, 404
+    if not (FRONTEND_DIST / path).is_file():
+        path = "index.html"
+    return send_from_directory(FRONTEND_DIST, path)
+
+
+def find_npm():
+    npm = shutil.which("npm")
+    if npm is None and sys.platform == "win32":
+        candidate = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "nodejs" / "npm.cmd"
+        npm = str(candidate) if candidate.is_file() else None
+    return npm
+
+
+def build_frontend():
+    """Builds frontend/dist when it is missing or older than the page's sources."""
+    built = FRONTEND_DIST / "index.html"
+    sources = [FRONTEND / "index.html", FRONTEND / "package.json", FRONTEND / "vite.config.js",
+               *(FRONTEND / "src").rglob("*"), *(FRONTEND / "public").rglob("*")]
+    newest = max((source.stat().st_mtime for source in sources if source.is_file()), default=0)
+    if built.is_file() and built.stat().st_mtime >= newest:
+        return
+    npm = find_npm()
+    if npm is None:
+        if built.is_file():
+            print("Uwaga: brak Node.js, używam wcześniej zbudowanej strony.", file=sys.stderr)
+            return
+        raise RuntimeError("Strona nie jest zbudowana, a do jej zbudowania potrzebny jest Node.js (npm).")
+    print("Buduję stronę (frontend)...", flush=True)
+    if not (FRONTEND / "node_modules").is_dir():
+        subprocess.run([npm, "ci", "--no-audit", "--no-fund"], cwd=FRONTEND, check=True)
+    subprocess.run([npm, "run", "build"], cwd=FRONTEND, check=True)
+
+
+def serve_app(*, port=8000, video=None, open_browser=True):
+    """`detect_vehicles.py --app`: the page and the API on one port, optionally starting a video."""
+    try:
+        build_frontend()
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError(f"Nie udało się zbudować strony ({error}).") from None
+    if video is not None:
+        session = new_session(Path(video).name)
+        shutil.copyfile(video, session.source)
+        begin_session(session)
+    url = f"http://127.0.0.1:{port}/"
+    print(f"Strona: {url}  (Ctrl+C kończy)", flush=True)
+    if open_browser:
+        Timer(1.5, webbrowser.open, args=(url,)).start()
+    app.run(host="127.0.0.1", port=port, threaded=True)
 
 
 if __name__ == "__main__":
