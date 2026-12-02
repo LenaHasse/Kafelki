@@ -31,10 +31,25 @@ function App() {
     const [state, setState] = useState(null);
     const [uploading, setUploading] = useState(false);
     const [requestError, setRequestError] = useState("");
+    const [backend, setBackend] = useState(null);
 
     const status = uploading ? "uploading" : state?.status;
     const active = ACTIVE_STATUSES.has(status) || uploading;
     const hasFrame = (state?.frames_analyzed ?? 0) > 0;
+
+    // Show which devices the models run on, and pick up an analysis started with `--app film.mp4`.
+    useEffect(() => {
+        let cancelled = false;
+        fetch("/api/health").then(readJson).then(data => !cancelled && setBackend(data)).catch(() => {});
+        fetch("/api/live/current").then(readJson).then(data => {
+            if (cancelled || !data.session) return;
+            setSession(current => current ?? data.session);
+            setVideoName(current => current || data.session.name);
+        }).catch(() => {});
+        return () => {
+            cancelled = true;
+        };
+    }, []);
 
     // Poll the statistics of the newest analysed frame while the video plays.
     useEffect(() => {
@@ -94,7 +109,7 @@ function App() {
         try {
             const data = await readJson(await fetch("/api/live", {
                 method: "POST",
-                headers: { "Content-Type": "video/mp4" },
+                headers: { "Content-Type": "video/mp4", "X-Filename": encodeURIComponent(file.name) },
                 body: file,
             }));
             setSession(data);
@@ -163,6 +178,12 @@ function App() {
                         <span>Flashing lights</span>
                         <h2>{hasFrame ? (state.emergency_active ? "Yes" : "No") : "—"}</h2>
                     </div>
+
+                    <div className="tile orange" title="From the first visible flash to emergency_active: true">
+                        <span>Alert latency</span>
+                        <h2>{state?.alert_latency_s != null ? `${state.alert_latency_s.toFixed(2)} s` : "—"}</h2>
+                        {state?.alerts > 1 && <small>avg {state.alert_latency_avg_s.toFixed(2)} s · {state.alerts} alerts</small>}
+                    </div>
                 </div>
 
                 <div className="video-container">
@@ -221,7 +242,11 @@ function App() {
                 </div>
             </main>
 
-            <footer>Kafelki · Emergency Vehicle Detection</footer>
+            <footer>
+                Kafelki · Emergency Vehicle Detection
+                {backend?.devices && ` · vehicles: ${backend.devices.vehicles}`
+                    + (backend.devices.beacons ? ` · beacons: ${backend.devices.beacons}` : "")}
+            </footer>
         </div>
     );
 }

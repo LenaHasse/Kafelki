@@ -1,6 +1,7 @@
 @echo off
 setlocal DisableDelayedExpansion
-rem Uruchamia backend (Flask, port 8000) i frontend (Vite) w osobnych oknach i otwiera przegladarke.
+rem Tryb do rozwijania frontendu: backend (Flask, port 8000) i Vite z przeladowaniem strony
+rem po kazdej zmianie kodu. Do zwyklego uzycia: wykryj.cmd --app
 
 set "ROOT=%~dp0"
 set "VENV=%ROOT%backend\.venv"

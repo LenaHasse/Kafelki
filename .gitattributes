@@ -1,0 +1,4 @@
+# Shell scripts run on Linux, macOS and WSL: keep LF even on a Windows checkout.
+*.sh text eol=lf
+# Windows launchers need CRLF.
+*.cmd text eol=crlf
